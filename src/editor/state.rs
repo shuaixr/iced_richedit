@@ -101,7 +101,9 @@ impl EditorState {
         if self.selection.is_empty() {
             return Ok(());
         }
-
+        self.document
+            .ensure_text_edit_allowed(self.selection)
+            .map_err(EditorError::Document)?;
         let from = self.selection.from();
         let to = self.selection.to();
 
@@ -125,7 +127,9 @@ impl EditorState {
         if text.is_empty() {
             return Ok(());
         }
-
+        self.document
+            .ensure_text_edit_allowed(self.selection)
+            .map_err(EditorError::Document)?;
         let from = self.selection.from();
         let to = self.selection.to();
         let is_cursor_input = self.selection.is_empty();
@@ -304,6 +308,10 @@ impl EditorState {
     }
 
     pub fn split_paragraph(&mut self) -> Result<(), EditorError> {
+        self.document
+            .ensure_text_edit_allowed(self.selection)
+            .map_err(EditorError::Document)?;
+
         let from = self.selection.from();
         let to = self.selection.to();
 
@@ -452,7 +460,13 @@ impl EditorState {
 
         let current = self.selection.head();
         let mut transaction = self.document.transaction();
-
+        if !forward
+            && let Some(cursor) = transaction
+                .unwrap_blockquote_at_start(current)
+                .map_err(EditorError::Document)?
+        {
+            return self.dispatch_cursor_edit(transaction.finish(), cursor, None, None);
+        }
         if !forward
             && transaction
                 .reset_text_block_at_start(current)
@@ -473,7 +487,13 @@ impl EditorState {
         let Some(adjacent) = adjacent else {
             return Ok(());
         };
-
+        if !self
+            .document
+            .same_text_container(current, adjacent)
+            .map_err(EditorError::Document)?
+        {
+            return Ok(());
+        }
         let at_boundary = self
             .document
             .cursor_at_paragraph_boundary(current, forward)
@@ -602,7 +622,9 @@ impl EditorState {
         if text.is_empty() {
             return Ok(());
         }
-
+        self.document
+            .ensure_text_edit_allowed(self.selection)
+            .map_err(EditorError::Document)?;
         let from = self.selection.from();
         let to = self.selection.to();
 
@@ -790,6 +812,33 @@ impl EditorState {
         };
 
         self.dispatch_transaction(transaction.finish(), self.selection, stored_marks)
+    }
+
+    /// Wraps selected top-level paragraphs in one blockquote.
+    ///
+    /// Existing blockquotes and other block types are rejected.
+    pub fn set_blockquote(&mut self) -> Result<(), EditorError> {
+        let mut transaction = self.document.transaction();
+
+        let selection = transaction
+            .wrap_in_blockquote(self.selection)
+            .map_err(EditorError::Document)?;
+
+        self.dispatch_transaction(transaction.finish(), selection, self.stored_marks.clone())
+    }
+
+    /// Removes the entire top-level blockquote touched by the selection.
+    ///
+    /// The blockquote must contain only paragraphs, and the selection must
+    /// not touch any other top-level block.
+    pub fn remove_blockquote(&mut self) -> Result<(), EditorError> {
+        let mut transaction = self.document.transaction();
+
+        let selection = transaction
+            .unwrap_blockquote(self.selection)
+            .map_err(EditorError::Document)?;
+
+        self.dispatch_transaction(transaction.finish(), selection, self.stored_marks.clone())
     }
 }
 

@@ -1,3 +1,4 @@
+mod blockquote;
 mod cache;
 mod code_block;
 mod code_join;

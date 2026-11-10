@@ -1,5 +1,8 @@
-use std::sync::Arc;
+mod blockquote;
 
+use crate::document::text_block::{editing_context_at, text_blocks};
+use crate::document::{Document, DocumentError, Mark, Position, schema::DocumentSchema};
+use crate::document::{TextBlockKind, TextSelection};
 use prosemirror::transform::Step;
 use prosemirror::transform::structure::can_join;
 use prosemirror::transform::transform::StepError as TransformStepError;
@@ -8,10 +11,7 @@ use prosemirror::{
     model::{Fragment, Node, NodeType, ResolvedPos},
     transform::{MarkOrType, Transform},
 };
-
-use crate::document::text_block::text_blocks;
-use crate::document::{Document, DocumentError, Mark, Position, schema::DocumentSchema};
-use crate::document::{TextBlockKind, TextSelection};
+use std::sync::Arc;
 
 pub struct Transaction {
     schema: Arc<DocumentSchema>,
@@ -43,14 +43,9 @@ impl Transaction {
         let offset = position.utf16_offset();
 
         self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
+            let context = editing_context_at(&self.transform.doc, offset)?;
 
-            if resolved.depth != 1 || !resolved.parent().is_textblock() {
-                return Err(DocumentError::InvalidPosition { position: offset });
-            }
-
-            Ok(TextBlockKind::from_node(resolved.parent())? == TextBlockKind::CodeBlock)
+            Ok(context.kind == TextBlockKind::CodeBlock)
         })
     }
 
@@ -263,14 +258,9 @@ impl Transaction {
         let offset = self.validate_position(position)?;
 
         self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
+            let context = editing_context_at(&self.transform.doc, offset)?;
 
-            if !resolved.parent().is_textblock() {
-                return Err(DocumentError::InvalidPosition { position: offset });
-            }
-
-            if TextBlockKind::from_node(resolved.parent())? == TextBlockKind::CodeBlock {
+            if context.kind == TextBlockKind::CodeBlock {
                 return Err(DocumentError::TransformFailed(
                     "code blocks cannot be split into separate blocks".to_owned(),
                 ));
@@ -295,19 +285,17 @@ impl Transaction {
         position: Position,
     ) -> Result<Position, DocumentError> {
         let offset = self.validate_position(position)?;
-
+        if let Some(cursor) = self.exit_blockquote_from_empty_tail(position)? {
+            return Ok(cursor);
+        }
         let (kind, start, end) = self.schema.scope(|| {
             let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
                 .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
 
-            if resolved.depth != 1 || !resolved.parent().is_textblock() {
-                return Err(DocumentError::InvalidDocument(
-                    "Enter currently requires a top-level text block".to_owned(),
-                ));
-            }
+            let context = editing_context_at(&self.transform.doc, offset)?;
 
             Ok((
-                TextBlockKind::from_node(resolved.parent())?,
+                context.kind,
                 resolved.start(resolved.depth),
                 resolved.end(resolved.depth),
             ))
@@ -373,15 +361,11 @@ impl Transaction {
             let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
                 .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
 
-            if resolved.depth != 1 || !resolved.parent().is_textblock() {
-                return Err(DocumentError::InvalidDocument(
-                    "backward deletion currently requires a top-level text block".to_owned(),
-                ));
-            }
+            let context = editing_context_at(&self.transform.doc, offset)?;
 
             let at_start = offset == resolved.start(resolved.depth);
 
-            let should_reset = match TextBlockKind::from_node(resolved.parent())? {
+            let should_reset = match context.kind {
                 TextBlockKind::Heading { .. } => true,
                 TextBlockKind::CodeBlock => offset == 1 || resolved.parent().content_size() == 0,
                 TextBlockKind::Paragraph => false,
@@ -410,21 +394,31 @@ impl Transaction {
             let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
                 .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
 
-            if resolved.depth != 0 {
-                return Err(DocumentError::TransformFailed(
-                    "joining currently requires a boundary between top-level text blocks"
-                        .to_owned(),
-                ));
-            }
+            let parent = resolved.parent();
 
-            let index = resolved.index(0);
+            let inside_blockquote = match resolved.depth {
+                0 => false,
+                1 if parent.r#type().name() == "blockquote"
+                    && !parent.is_atom()
+                    && !parent.r#type().is_isolating() =>
+                {
+                    true
+                }
+                _ => {
+                    return Err(DocumentError::TransformFailed(
+                        "joining requires a top-level or single-level blockquote boundary"
+                            .to_owned(),
+                    ));
+                }
+            };
+
+            let index = resolved.index(resolved.depth);
 
             let left = index
                 .checked_sub(1)
-                .and_then(|index| self.transform.doc.maybe_child(index));
+                .and_then(|index| parent.maybe_child(index));
 
-            let right = self.transform.doc.maybe_child(index);
-
+            let right = parent.maybe_child(index);
             let (Some(left), Some(right)) = (left, right) else {
                 return Err(DocumentError::TransformFailed(
                     "joining requires text blocks on both sides".to_owned(),
@@ -445,7 +439,13 @@ impl Transaction {
 
             let left_kind = TextBlockKind::from_node(left)?;
             let right_kind = TextBlockKind::from_node(right)?;
-
+            if inside_blockquote
+                && (left_kind != TextBlockKind::Paragraph || right_kind != TextBlockKind::Paragraph)
+            {
+                return Err(DocumentError::TransformFailed(
+                    "joining inside a blockquote currently requires paragraphs".to_owned(),
+                ));
+            }
             if left_kind == TextBlockKind::CodeBlock || right_kind == TextBlockKind::CodeBlock {
                 left.check().map_err(DocumentError::InvalidDocument)?;
                 right.check().map_err(DocumentError::InvalidDocument)?;

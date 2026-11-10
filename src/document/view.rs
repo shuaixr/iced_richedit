@@ -75,6 +75,7 @@ pub(crate) struct ParagraphView {
     runs: Vec<MarkedRange>,
     lines: Vec<Range<usize>>,
     kind: TextBlockKind,
+    blockquote: Option<Range<usize>>,
     composition: Option<CompositionMap>,
 }
 
@@ -98,11 +99,21 @@ impl ParagraphView {
         Self {
             kind,
             start,
+            blockquote: None,
             text,
             runs,
             lines,
             composition: None,
         }
+    }
+
+    pub(crate) fn blockquote(&self) -> Option<&Range<usize>> {
+        self.blockquote.as_ref()
+    }
+
+    pub(super) fn with_blockquote(mut self, range: Range<usize>) -> Self {
+        self.blockquote = Some(range);
+        self
     }
 
     pub(crate) fn start(&self) -> Position {
@@ -397,6 +408,7 @@ impl ParagraphView {
 
         Ok(Self {
             kind: first.kind,
+            blockquote: first.blockquote.clone(),
             start: first.start,
             text,
             runs,

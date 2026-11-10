@@ -67,11 +67,19 @@ pub(super) fn ensure_inline_formatting_allowed(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EditingContext {
+    pub(super) kind: TextBlockKind,
+    pub(super) blockquote: Option<usize>,
+}
+
 /// A borrowed text block and its actual location in the document tree.
 ///
 /// Create and consume these records inside the document's schema scope.
 pub(super) struct TextBlockSource<'a> {
     pub(super) node: &'a DynamicNode,
+    pub(super) parent: &'a DynamicNode,
+    pub(super) parent_content_start: usize,
     pub(super) depth: usize,
     before: usize,
 }
@@ -97,6 +105,29 @@ impl TextBlockSource<'_> {
             self.content_end() >= from && self.content_start() < to
         }
     }
+
+    pub(super) fn editing_context(&self) -> Result<EditingContext, DocumentError> {
+        let kind = TextBlockKind::from_node(self.node)?;
+
+        let blockquote = match self.depth {
+            1 => None,
+            2 if self.parent.r#type().name() == "blockquote"
+                && !self.parent.is_atom()
+                && !self.parent.r#type().is_isolating()
+                && kind == TextBlockKind::Paragraph =>
+            {
+                Some(self.parent_content_start - 1)
+            }
+            _ => {
+                return Err(DocumentError::InvalidDocument(
+                    "editing supports top-level text blocks and single-level quoted paragraphs"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        Ok(EditingContext { kind, blockquote })
+    }
 }
 
 /// Visits text blocks in document order without flattening their positions.
@@ -104,6 +135,61 @@ pub(super) fn text_blocks(root: &DynamicNode) -> Result<Vec<TextBlockSource<'_>>
     let mut blocks = Vec::new();
     collect_children(root, 0, 1, &mut blocks)?;
     Ok(blocks)
+}
+
+pub(super) fn editing_context_at(
+    root: &DynamicNode,
+    offset: usize,
+) -> Result<EditingContext, DocumentError> {
+    let blocks = text_blocks(root)?;
+
+    let source = blocks
+        .iter()
+        .find(|source| source.content_start() <= offset && offset <= source.content_end())
+        .ok_or(DocumentError::InvalidPosition { position: offset })?;
+
+    source.editing_context()
+}
+
+pub(super) fn ensure_editable_range(
+    root: &DynamicNode,
+    from: usize,
+    to: usize,
+) -> Result<(), DocumentError> {
+    let blocks = text_blocks(root)?;
+
+    let context_at = |offset: usize| {
+        blocks
+            .iter()
+            .find(|source| source.content_start() <= offset && offset <= source.content_end())
+            .ok_or(DocumentError::InvalidPosition { position: offset })?
+            .editing_context()
+    };
+
+    let first = context_at(from)?;
+    let last = context_at(to)?;
+
+    if first.blockquote != last.blockquote {
+        return Err(DocumentError::TransformFailed(
+            "text replacement across blockquote boundaries is not supported yet".to_owned(),
+        ));
+    }
+
+    for source in &blocks {
+        if !source.is_touched_by(from, to) {
+            continue;
+        }
+
+        let context = source.editing_context()?;
+
+        if context.blockquote != first.blockquote {
+            return Err(DocumentError::TransformFailed(
+                "text replacement across blockquote boundaries is not supported yet".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn collect_children<'a>(
@@ -128,6 +214,8 @@ fn collect_children<'a>(
         if node.is_textblock() {
             blocks.push(TextBlockSource {
                 node,
+                parent,
+                parent_content_start: content_start,
                 depth,
                 before,
             });

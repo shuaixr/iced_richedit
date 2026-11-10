@@ -154,6 +154,7 @@ impl Focusable for State {
         self.ime.cancel();
     }
 }
+
 impl State {
     pub(super) fn hit_test(&mut self, point: Point) -> Option<Position> {
         let position = self.hit_test_position(point)?;
@@ -436,6 +437,39 @@ impl State {
             .iter()
             .flat_map(|item| item.composition_selection_bounds(&selection))
             .collect()
+    }
+
+    pub(super) fn blockquote_bounds(&self) -> Vec<Rectangle> {
+        if self.has_error {
+            return Vec::new();
+        }
+
+        let mut groups: Vec<(&std::ops::Range<usize>, Rectangle)> = Vec::new();
+
+        for item in &self.paragraphs {
+            let Some(range) = item.view.as_ref().and_then(|view| view.blockquote()) else {
+                continue;
+            };
+
+            if let Some((previous, bounds)) = groups.last_mut()
+                && *previous == range
+            {
+                bounds.height = item.origin.y + item.height - bounds.y;
+                continue;
+            }
+
+            groups.push((
+                range,
+                Rectangle {
+                    x: item.origin.x - super::BLOCKQUOTE_INDENT + super::BLOCKQUOTE_LINE_OFFSET,
+                    y: item.origin.y,
+                    width: super::BLOCKQUOTE_LINE_WIDTH,
+                    height: item.height,
+                },
+            ));
+        }
+
+        groups.into_iter().map(|(_, bounds)| bounds).collect()
     }
 }
 

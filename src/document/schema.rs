@@ -4,7 +4,7 @@ use prosemirror::{
     dynamic::{
         DynamicMark, DynamicMarkType, DynamicNode, DynamicNodeType, DynamicSchema, types::Dyn,
     },
-    model::{MarkSet, Node, NodeType},
+    model::{Fragment, MarkSet, Node, NodeType},
 };
 
 use crate::document::{DocumentError, Mark, TextBlockKind};
@@ -151,6 +151,31 @@ impl DocumentSchema {
             Ok(node_type.create_node(None, None))
         })
     }
+
+    pub(super) fn blockquote_node(
+        &self,
+        content: &Fragment<Dyn>,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.scope(|| {
+            let node_type = self.inner.node_type("blockquote").ok_or_else(|| {
+                DocumentError::InvalidSchema("schema must define the blockquote node".to_owned())
+            })?;
+
+            if node_type.is_atom() || node_type.is_isolating() {
+                return Err(DocumentError::TransformFailed(
+                    "blockquote wrapping requires a non-atomic, \
+                        non-isolating container"
+                        .to_owned(),
+                ));
+            }
+
+            let node = node_type.create_node(Some(content), None);
+
+            node.check().map_err(DocumentError::InvalidDocument)?;
+
+            Ok(node)
+        })
+    }
 }
 
 fn schema_spec() -> serde_json::Value {
@@ -162,6 +187,11 @@ fn schema_spec() -> serde_json::Value {
             "paragraph": {
                 "content": "inline*",
                 "group": "block"
+            },
+            "blockquote": {
+                "content": "block+",
+                "group": "block",
+                "defining": true
             },
             "heading": {
                 "content": "inline*",
@@ -401,27 +431,32 @@ mod tests {
                     "type": "blockquote",
                     "content": [
                         {
-                            "type": "paragraph",
+                            "type": "blockquote",
                             "content": [
                                 {
-                                    "type": "text",
-                                    "text": "A"
-                                }
-                            ]
-                        },
-                        {
-                            "type": "paragraph",
-                            "content": [
+                                    "type": "paragraph",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": "A"
+                                        }
+                                    ]
+                                },
                                 {
-                                    "type": "text",
-                                    "text": "B"
+                                    "type": "paragraph",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": "B"
+                                        }
+                                    ]
                                 }
                             ]
                         }
                     ]
                 }
             ]),
-            4,
+            5,
         );
     }
 

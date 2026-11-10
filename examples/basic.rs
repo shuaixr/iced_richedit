@@ -52,6 +52,8 @@ enum Message {
     SetParagraph,
     SetCodeBlock,
     RemoveLink,
+    SetBlockquote,
+    RemoveBlockquote,
 
     #[cfg(feature = "perf-diagnostics")]
     Performance(PerformanceMessage),
@@ -92,7 +94,6 @@ fn performance_operation(message: &Message) -> Option<Operation> {
             | EditorAction::ExtendRight
             | EditorAction::SelectAll => Operation::EditSelection,
         },
-
         Message::ToggleStrong
         | Message::ToggleEmphasis
         | Message::ToggleUnderline
@@ -101,7 +102,9 @@ fn performance_operation(message: &Message) -> Option<Operation> {
         | Message::RemoveLink
         | Message::SetHeading(_)
         | Message::SetParagraph
-        | Message::SetCodeBlock => Operation::EditFormat,
+        | Message::SetCodeBlock
+        | Message::SetBlockquote
+        | Message::RemoveBlockquote => Operation::EditFormat,
     })
 }
 
@@ -400,6 +403,8 @@ impl Basic {
             Message::SetParagraph => self.editor.set_paragraph(),
             Message::SetCodeBlock => self.editor.set_code_block(),
             Message::RemoveLink => self.editor.remove_link(),
+            Message::SetBlockquote => self.editor.set_blockquote(),
+            Message::RemoveBlockquote => self.editor.remove_blockquote(),
 
             #[cfg(feature = "perf-diagnostics")]
             Message::Performance(action) => {
@@ -457,6 +462,8 @@ impl Basic {
             button("H2").on_press(Message::SetHeading(2)),
             button("Code Block").on_press(Message::SetCodeBlock),
             button("Body").on_press(Message::SetParagraph),
+            button("Quote").on_press(Message::SetBlockquote),
+            button("Remove quote").on_press(Message::RemoveBlockquote),
         ]
         .spacing(8);
 

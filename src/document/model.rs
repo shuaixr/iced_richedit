@@ -1,7 +1,7 @@
 use crate::document::{
-    DocumentError, Mark, ParagraphView, Position, TextBlockKind, TextSelection,
+    DocumentError, Mark, ParagraphView, Position, TextSelection,
     schema::DocumentSchema,
-    text_block::text_blocks,
+    text_block::{editing_context_at, ensure_editable_range, text_blocks},
     transaction::Transaction,
     view::{MarkedRange, append_text_run},
 };
@@ -250,11 +250,7 @@ impl Document {
                 }
             };
             for source in text_blocks(&self.node)? {
-                if source.depth != 1 {
-                    return Err(DocumentError::InvalidDocument(
-                        "cursor navigation requires top-level text blocks".to_owned(),
-                    ));
-                }
+                source.editing_context()?;
 
                 let text = Self::navigation_text(source.node)?;
                 let content_start = source.content_start();
@@ -286,11 +282,7 @@ impl Document {
             let resolved = ResolvedPos::<Dyn>::resolve(&self.node, offset)
                 .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
 
-            if resolved.depth != 1 || !resolved.parent().is_textblock() {
-                return Err(DocumentError::InvalidDocument(
-                    "paragraph deletion requires a top-level text block".to_owned(),
-                ));
-            }
+            editing_context_at(&self.node, offset)?;
 
             let boundary = if forward {
                 resolved.end(resolved.depth)
@@ -404,23 +396,45 @@ impl Document {
             let mut views = Vec::with_capacity(blocks.len());
 
             for source in blocks {
-                if source.depth != 1 {
-                    return Err(DocumentError::InvalidDocument(
-                        "paragraph projection requires top-level text blocks".to_owned(),
-                    ));
-                }
+                let context = source.editing_context()?;
+                let kind = context.kind;
+
+                let blockquote = context
+                    .blockquote
+                    .map(|before| before..before + source.parent.node_size());
 
                 let (text, runs) = self.paragraph_text_runs(source.node)?;
 
-                views.push(ParagraphView::with_runs(
+                let mut view = ParagraphView::with_runs(
                     Position::from_utf16_offset(source.content_start()),
                     text,
                     runs,
-                    TextBlockKind::from_node(source.node)?,
-                ));
+                    kind,
+                );
+
+                if let Some(range) = blockquote {
+                    view = view.with_blockquote(range);
+                }
+
+                views.push(view);
             }
 
             Ok(views)
+        })
+    }
+
+    pub(crate) fn ensure_text_edit_allowed(
+        &self,
+        selection: TextSelection,
+    ) -> Result<(), DocumentError> {
+        self.validate_selection(selection)?;
+
+        self.schema.scope(|| {
+            ensure_editable_range(
+                &self.node,
+                selection.from().utf16_offset(),
+                selection.to().utf16_offset(),
+            )
         })
     }
 
@@ -597,6 +611,17 @@ impl Document {
                 DocumentError::InvalidDocument("composition end paragraph is missing".to_owned())
             })?;
 
+        let blockquote = views[first].blockquote();
+
+        if views[first..=last]
+            .iter()
+            .any(|view| view.blockquote() != blockquote)
+        {
+            return Err(DocumentError::InvalidDocument(
+                "composition across blockquote boundaries is not supported yet".to_owned(),
+            ));
+        }
+
         let inherited_marks;
 
         let preedit_marks = match stored_marks {
@@ -634,6 +659,20 @@ impl Document {
                 selection.from().utf16_offset(),
                 selection.to().utf16_offset(),
             )
+        })
+    }
+
+    pub(crate) fn same_text_container(
+        &self,
+        left: Position,
+        right: Position,
+    ) -> Result<bool, DocumentError> {
+        self.schema.scope(|| {
+            let left = editing_context_at(&self.node, left.utf16_offset())?;
+
+            let right = editing_context_at(&self.node, right.utf16_offset())?;
+
+            Ok(left.blockquote == right.blockquote)
         })
     }
 }

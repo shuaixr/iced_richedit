@@ -35,6 +35,10 @@ const PADDING: f32 = 12.0;
 const PARAGRAPH_SPACING: f32 = 8.0;
 const TEXT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 24.0;
+const BLOCKQUOTE_INDENT: f32 = 20.0;
+const BLOCKQUOTE_LINE_OFFSET: f32 = 4.0;
+const BLOCKQUOTE_LINE_WIDTH: f32 = 3.0;
+
 pub struct RichEdit<'a, Message> {
     editor: &'a EditorState,
     width: Length,
@@ -397,6 +401,7 @@ where
                 None => self.editor.document().paragraph_views(),
             }
         };
+
         #[cfg(feature = "perf-diagnostics")]
         if let Some(diagnostics) = self.diagnostics {
             diagnostics.observe_layout(size.width, size.height, views.as_ref().ok().map(Vec::len));
@@ -408,7 +413,9 @@ where
                     || views.len() != state.paragraphs.len()
                     || views.iter().zip(&state.paragraphs).any(|(view, previous)| {
                         previous.view.as_ref().is_none_or(|previous| {
-                            previous.start() != view.start() || !previous.has_same_content(view)
+                            previous.start() != view.start()
+                                || previous.blockquote() != view.blockquote()
+                                || !previous.has_same_content(view)
                         })
                     })
             }
@@ -461,6 +468,13 @@ where
                 let mut y = PADDING;
 
                 for view in views {
+                    let indent = if view.blockquote().is_some() {
+                        BLOCKQUOTE_INDENT
+                    } else {
+                        0.0
+                    };
+
+                    let paragraph_width = (content_width - indent).max(0.0);
                     let previous_item = previous.next();
 
                     // Document offsets do not affect shaping, but text and marks do.
@@ -472,7 +486,8 @@ where
                                 .is_some_and(|old| old.has_same_content(&view))
                     });
 
-                    let desired = rich_paragraph_text(&view, content_width, font).with_content(());
+                    let desired =
+                        rich_paragraph_text(&view, paragraph_width, font).with_content(());
 
                     let line_height = desired.line_height.to_absolute(desired.size).0;
 
@@ -495,14 +510,14 @@ where
                                 #[cfg(feature = "perf-diagnostics")]
                                 self.record_cache_decision(Counter::ParagraphRebuilt);
 
-                                make_rich_paragraph(&view, content_width, font, self.link_color)
+                                make_rich_paragraph(&view, paragraph_width, font, self.link_color)
                             }
                         },
                         None => {
                             #[cfg(feature = "perf-diagnostics")]
                             self.record_cache_decision(Counter::ParagraphRebuilt);
 
-                            make_rich_paragraph(&view, content_width, font, self.link_color)
+                            make_rich_paragraph(&view, paragraph_width, font, self.link_color)
                         }
                     };
                     let minimum_height = view.line_count() as f32 * line_height;
@@ -516,7 +531,7 @@ where
                         .max(trailing_height);
                     state.paragraphs.push(LaidOutParagraph {
                         paragraph,
-                        origin: Point::new(PADDING, y),
+                        origin: Point::new(PADDING + indent, y),
                         height,
                         view: Some(view),
                     });
@@ -620,7 +635,29 @@ where
             let Some(text_clip) = content_bounds.intersection(&clip) else {
                 return;
             };
+            let blockquote_color = Color {
+                a: 0.35,
+                ..palette.background.base.text
+            };
 
+            for rectangle in state.blockquote_bounds() {
+                let line = Rectangle {
+                    x: bounds.x + rectangle.x,
+                    y: bounds.y + rectangle.y - state.scroll_y,
+                    width: rectangle.width,
+                    height: rectangle.height,
+                };
+
+                if let Some(line) = line.intersection(&text_clip) {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: line,
+                            ..renderer::Quad::default()
+                        },
+                        blockquote_color,
+                    );
+                }
+            }
             let color = if state.has_error {
                 palette.danger.base.color
             } else {
