@@ -438,35 +438,28 @@ impl State {
             .flat_map(|item| item.composition_selection_bounds(&selection))
             .collect()
     }
-
     pub(super) fn blockquote_bounds(&self) -> Vec<Rectangle> {
         if self.has_error {
             return Vec::new();
         }
 
-        let mut groups: Vec<(&std::ops::Range<usize>, Rectangle)> = Vec::new();
+        let mut groups: Vec<(&crate::document::ContainerView, Rectangle)> = Vec::new();
 
         for item in &self.paragraphs {
-            let Some(range) = item.view.as_ref().and_then(|view| view.blockquote()) else {
+            let Some(container) = item.view.as_ref().and_then(|view| view.container()) else {
                 continue;
             };
 
             if let Some((previous, bounds)) = groups.last_mut()
-                && *previous == range
+                && *previous == container
             {
                 bounds.height = item.origin.y + item.height - bounds.y;
                 continue;
             }
 
-            groups.push((
-                range,
-                Rectangle {
-                    x: item.origin.x - super::BLOCKQUOTE_INDENT + super::BLOCKQUOTE_LINE_OFFSET,
-                    y: item.origin.y,
-                    width: super::BLOCKQUOTE_LINE_WIDTH,
-                    height: item.height,
-                },
-            ));
+            let layout = super::container::ContainerLayout::for_kind(container.kind());
+
+            groups.push((container, layout.rule_bounds(item.origin, item.height)));
         }
 
         groups.into_iter().map(|(_, bounds)| bounds).collect()

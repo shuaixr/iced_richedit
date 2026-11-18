@@ -1,3 +1,4 @@
+mod container;
 mod ime;
 mod paste;
 #[cfg(all(test, feature = "renderer-tests"))]
@@ -8,7 +9,7 @@ use self::state::{LaidOutParagraph, State};
 use crate::{
     document::{Mark, ParagraphView, TextBlockKind, TextSelection},
     editor::{EditorAction, EditorState},
-    widget::state::ObservedPreedit,
+    widget::{container::ContainerLayout, state::ObservedPreedit},
 };
 use iced::advanced::text::Paragraph as _;
 use iced::time::Instant;
@@ -414,7 +415,7 @@ where
                     || views.iter().zip(&state.paragraphs).any(|(view, previous)| {
                         previous.view.as_ref().is_none_or(|previous| {
                             previous.start() != view.start()
-                                || previous.blockquote() != view.blockquote()
+                                || previous.container() != view.container()
                                 || !previous.has_same_content(view)
                         })
                     })
@@ -468,13 +469,15 @@ where
                 let mut y = PADDING;
 
                 for view in views {
-                    let indent = if view.blockquote().is_some() {
-                        BLOCKQUOTE_INDENT
-                    } else {
-                        0.0
-                    };
+                    let container_layout = view
+                        .container()
+                        .map(|container| ContainerLayout::for_kind(container.kind()));
 
-                    let paragraph_width = (content_width - indent).max(0.0);
+                    let paragraph_width = container_layout
+                        .map_or(content_width, |layout| layout.text_width(content_width));
+
+                    let origin_x =
+                        container_layout.map_or(PADDING, |layout| layout.text_origin_x(PADDING));
                     let previous_item = previous.next();
 
                     // Document offsets do not affect shaping, but text and marks do.
@@ -531,7 +534,7 @@ where
                         .max(trailing_height);
                     state.paragraphs.push(LaidOutParagraph {
                         paragraph,
-                        origin: Point::new(PADDING + indent, y),
+                        origin: Point::new(origin_x, y),
                         height,
                         view: Some(view),
                     });

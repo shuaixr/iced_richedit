@@ -1,14 +1,18 @@
 mod blockquote;
+mod container;
+mod content;
+mod convert;
+mod editing;
+mod split_join;
 
-use crate::document::text_block::{editing_context_at, text_blocks};
+use crate::document::text_block::{TextBlockSource, editing_context_at};
 use crate::document::{Document, DocumentError, Mark, Position, schema::DocumentSchema};
 use crate::document::{TextBlockKind, TextSelection};
 use prosemirror::transform::Step;
-use prosemirror::transform::structure::can_join;
 use prosemirror::transform::transform::StepError as TransformStepError;
 use prosemirror::{
     dynamic::{DynamicNode, types::Dyn},
-    model::{Fragment, Node, NodeType, ResolvedPos},
+    model::{Fragment, Node, ResolvedPos},
     transform::{MarkOrType, Transform},
 };
 use std::sync::Arc;
@@ -251,90 +255,6 @@ impl Transaction {
         Ok(self)
     }
 
-    pub(crate) fn split_paragraph(
-        &mut self,
-        position: Position,
-    ) -> Result<&mut Self, DocumentError> {
-        let offset = self.validate_position(position)?;
-
-        self.schema.scope(|| {
-            let context = editing_context_at(&self.transform.doc, offset)?;
-
-            if context.kind == TextBlockKind::CodeBlock {
-                return Err(DocumentError::TransformFailed(
-                    "code blocks cannot be split into separate blocks".to_owned(),
-                ));
-            }
-
-            self.transform
-                .split(offset, Some(1), None)
-                .map_err(|error| match error {
-                    TransformStepError::ApplyFailed(message) => {
-                        DocumentError::TransformFailed(message)
-                    }
-                })?;
-
-            Ok(())
-        })?;
-
-        Ok(self)
-    }
-
-    pub(crate) fn split_text_block_for_enter(
-        &mut self,
-        position: Position,
-    ) -> Result<Position, DocumentError> {
-        let offset = self.validate_position(position)?;
-        if let Some(cursor) = self.exit_blockquote_from_empty_tail(position)? {
-            return Ok(cursor);
-        }
-        let (kind, start, end) = self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
-
-            let context = editing_context_at(&self.transform.doc, offset)?;
-
-            Ok((
-                context.kind,
-                resolved.start(resolved.depth),
-                resolved.end(resolved.depth),
-            ))
-        })?;
-        if kind == TextBlockKind::CodeBlock {
-            self.insert_text_with_marks(position, "\n", &[])?;
-
-            return Ok(Position::from_utf16_offset(offset + 1));
-        }
-        if matches!(kind, TextBlockKind::Heading { .. }) && start == end {
-            self.set_text_block_kind(TextSelection::cursor(position), TextBlockKind::Paragraph)?;
-
-            return Ok(position);
-        }
-
-        self.split_paragraph(position)?;
-
-        let cursor = Position::from_utf16_offset(offset + 2);
-
-        if matches!(kind, TextBlockKind::Heading { .. }) {
-            let paragraph_cursor = if offset == start {
-                Some(position)
-            } else if offset == end {
-                Some(cursor)
-            } else {
-                None
-            };
-
-            if let Some(paragraph_cursor) = paragraph_cursor {
-                self.set_text_block_kind(
-                    TextSelection::cursor(paragraph_cursor),
-                    TextBlockKind::Paragraph,
-                )?;
-            }
-        }
-
-        Ok(cursor)
-    }
-
     fn apply_steps(&mut self, steps: &[Step<Dyn>]) -> Result<(), DocumentError> {
         self.schema.scope(|| {
             for step in steps {
@@ -358,16 +278,14 @@ impl Transaction {
         let offset = self.validate_position(position)?;
 
         let should_convert = self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
+            let source = TextBlockSource::resolve(&self.transform.doc, offset)?;
 
-            let context = editing_context_at(&self.transform.doc, offset)?;
-
-            let at_start = offset == resolved.start(resolved.depth);
+            let context = source.editing_context()?;
+            let at_start = offset == source.content_start();
 
             let should_reset = match context.kind {
                 TextBlockKind::Heading { .. } => true,
-                TextBlockKind::CodeBlock => offset == 1 || resolved.parent().content_size() == 0,
+                TextBlockKind::CodeBlock => offset == 1 || source.node.content_size() == 0,
                 TextBlockKind::Paragraph => false,
             };
 
@@ -381,114 +299,6 @@ impl Transaction {
         self.set_text_block_kind(TextSelection::cursor(position), TextBlockKind::Paragraph)?;
 
         Ok(true)
-    }
-
-    pub(crate) fn join_paragraphs(
-        &mut self,
-        position: Position,
-    ) -> Result<&mut Self, DocumentError> {
-        let offset = position.utf16_offset();
-        let previous_step_count = self.transform.steps.len();
-
-        self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.transform.doc, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
-
-            let parent = resolved.parent();
-
-            let inside_blockquote = match resolved.depth {
-                0 => false,
-                1 if parent.r#type().name() == "blockquote"
-                    && !parent.is_atom()
-                    && !parent.r#type().is_isolating() =>
-                {
-                    true
-                }
-                _ => {
-                    return Err(DocumentError::TransformFailed(
-                        "joining requires a top-level or single-level blockquote boundary"
-                            .to_owned(),
-                    ));
-                }
-            };
-
-            let index = resolved.index(resolved.depth);
-
-            let left = index
-                .checked_sub(1)
-                .and_then(|index| parent.maybe_child(index));
-
-            let right = parent.maybe_child(index);
-            let (Some(left), Some(right)) = (left, right) else {
-                return Err(DocumentError::TransformFailed(
-                    "joining requires text blocks on both sides".to_owned(),
-                ));
-            };
-
-            if !left.is_textblock()
-                || !right.is_textblock()
-                || left.is_atom()
-                || right.is_atom()
-                || left.r#type().is_isolating()
-                || right.r#type().is_isolating()
-            {
-                return Err(DocumentError::TransformFailed(
-                    "joining requires non-atomic, non-isolating text blocks".to_owned(),
-                ));
-            }
-
-            let left_kind = TextBlockKind::from_node(left)?;
-            let right_kind = TextBlockKind::from_node(right)?;
-            if inside_blockquote
-                && (left_kind != TextBlockKind::Paragraph || right_kind != TextBlockKind::Paragraph)
-            {
-                return Err(DocumentError::TransformFailed(
-                    "joining inside a blockquote currently requires paragraphs".to_owned(),
-                ));
-            }
-            if left_kind == TextBlockKind::CodeBlock || right_kind == TextBlockKind::CodeBlock {
-                left.check().map_err(DocumentError::InvalidDocument)?;
-                right.check().map_err(DocumentError::InvalidDocument)?;
-
-                let right_content = Self::converted_text_content(&self.schema, right, left_kind)?;
-
-                if right_content.size() != right.content_size() {
-                    return Err(DocumentError::TransformFailed(
-                        "joining must preserve converted content positions".to_owned(),
-                    ));
-                }
-
-                let replacement = left.copy(|content| content.clone().append(right_content));
-
-                replacement
-                    .check()
-                    .map_err(DocumentError::InvalidDocument)?;
-
-                let from = offset - left.node_size();
-                let to = offset + right.node_size();
-
-                self.transform
-                    .replace_with(from, to, Fragment::from(vec![replacement]));
-            } else {
-                if can_join::<Dyn>(&self.transform.doc, offset) != Some(true) {
-                    return Err(DocumentError::TransformFailed(format!(
-                        "paragraphs cannot be joined at position {offset}"
-                    )));
-                }
-
-                self.transform.join(offset, Some(1));
-            }
-
-            if self.transform.steps.len() == previous_step_count {
-                return Err(DocumentError::TransformFailed(format!(
-                    "paragraphs could not be joined at position {offset}"
-                )));
-            }
-
-            Ok(())
-        })?;
-
-        Ok(self)
     }
 
     pub(crate) fn replace_plain_text(
@@ -519,9 +329,7 @@ impl Transaction {
 
         for (index, part) in normalized.split('\n').enumerate() {
             if index > 0 {
-                self.split_paragraph(cursor)?;
-
-                cursor = Position::from_utf16_offset(cursor.utf16_offset() + 2);
+                cursor = self.split_paragraph(cursor)?;
             }
 
             self.insert_text_with_marks(cursor, part, marks)?;
@@ -532,155 +340,6 @@ impl Transaction {
 
         Ok(cursor)
     }
-
-    fn converted_text_content(
-        schema: &DocumentSchema,
-        node: &DynamicNode,
-        kind: TextBlockKind,
-    ) -> Result<Fragment<Dyn>, DocumentError> {
-        let mut text = String::new();
-
-        for index in 0..node.child_count() {
-            let child = node.maybe_child(index).ok_or_else(|| {
-                DocumentError::InvalidDocument("text block child is missing".to_owned())
-            })?;
-
-            if child.is_text() {
-                text.push_str(&child.text_content());
-            } else if child.r#type().name() == "hard_break" {
-                text.push('\n');
-            } else {
-                return Err(DocumentError::InvalidDocument(
-                    "block conversion encountered unsupported inline content".to_owned(),
-                ));
-            }
-        }
-
-        let mut children = Vec::new();
-
-        if kind == TextBlockKind::CodeBlock {
-            if !text.is_empty() {
-                children.push(schema.text_node_with_marks(&text, &[])?);
-            }
-        } else {
-            for (index, part) in text.split('\n').enumerate() {
-                if index > 0 {
-                    children.push(schema.hard_break_node()?);
-                }
-
-                if !part.is_empty() {
-                    children.push(schema.text_node_with_marks(part, &[])?);
-                }
-            }
-        }
-
-        Ok(Fragment::from(children))
-    }
-
-    pub(crate) fn set_text_block_kind(
-        &mut self,
-        selection: TextSelection,
-        kind: TextBlockKind,
-    ) -> Result<&mut Self, DocumentError> {
-        let from = self.validate_position(selection.from())?;
-        let to = self.validate_position(selection.to())?;
-
-        let attrs = match kind {
-            TextBlockKind::Paragraph | TextBlockKind::CodeBlock => {
-                serde_json::json!({})
-            }
-            TextBlockKind::Heading { level } => {
-                TextBlockKind::heading(level)?;
-                serde_json::json!({
-                    "level": level
-                })
-            }
-        };
-
-        self.schema.scope(|| {
-            let target_type = self.schema.text_block_type(kind)?;
-            let mut targets = Vec::new();
-            let mut selected = false;
-
-            for source in text_blocks(&self.transform.doc)? {
-                if !source.is_touched_by(from, to) {
-                    continue;
-                }
-
-                if source.depth != 1 {
-                    return Err(DocumentError::TransformFailed(
-                        "block conversion currently requires top-level text blocks".to_owned(),
-                    ));
-                }
-
-                selected = true;
-
-                let source_kind = TextBlockKind::from_node(source.node)?;
-
-                source
-                    .node
-                    .check()
-                    .map_err(DocumentError::InvalidDocument)?;
-
-                if source_kind == kind {
-                    continue;
-                }
-
-                let replacement = if source_kind == TextBlockKind::CodeBlock
-                    || kind == TextBlockKind::CodeBlock
-                {
-                    let content = Self::converted_text_content(&self.schema, source.node, kind)?;
-
-                    let node =
-                        target_type.create(attrs.clone(), Some(&content), source.node.marks());
-
-                    node.check().map_err(DocumentError::InvalidDocument)?;
-
-                    if node.node_size() != source.node.node_size() {
-                        return Err(DocumentError::TransformFailed(
-                            "block conversion must preserve content positions".to_owned(),
-                        ));
-                    }
-
-                    Some(node)
-                } else {
-                    None
-                };
-
-                targets.push((source.before(), source.node.node_size(), replacement));
-            }
-
-            if !selected {
-                return Err(DocumentError::InvalidPosition { position: from });
-            }
-
-            for (before, size, replacement) in targets {
-                let previous = self.transform.steps.len();
-
-                if let Some(node) = replacement {
-                    self.transform
-                        .replace_with(before, before + size, Fragment::from(vec![node]));
-                } else {
-                    self.transform.set_node_markup(
-                        before,
-                        Some(target_type),
-                        Some(attrs.clone()),
-                        None,
-                    );
-                }
-
-                if self.transform.steps.len() == previous {
-                    return Err(DocumentError::TransformFailed(format!(
-                        "text block could not be converted at position {before}"
-                    )));
-                }
-            }
-
-            Ok(())
-        })?;
-
-        Ok(self)
-    }
 }
 pub(crate) struct TransactionResult {
     document: Document,
@@ -688,12 +347,18 @@ pub(crate) struct TransactionResult {
 }
 
 impl TransactionResult {
+    pub(crate) fn has_document_change(&self) -> bool {
+        self.change.is_some()
+    }
+
     pub(crate) fn into_document(self) -> Document {
         self.document
     }
+
     pub(crate) fn into_parts(self) -> (Document, Option<DocumentChange>) {
         (self.document, self.change)
     }
+
     pub(crate) fn document(&self) -> &Document {
         &self.document
     }

@@ -1,4 +1,4 @@
-use std::time::Instant;
+mod deletion;
 
 use crate::{
     document::{Document, Mark, Position, TextBlockKind, TextSelection, TransactionResult},
@@ -8,6 +8,7 @@ use crate::{
         history::{History, HistoryEntry},
     },
 };
+use std::time::Instant;
 
 pub struct EditorState {
     document: Document,
@@ -453,81 +454,6 @@ impl EditorState {
         self.delete_adjacent(true, true)
     }
 
-    fn delete_adjacent(&mut self, forward: bool, by_word: bool) -> Result<(), EditorError> {
-        if !self.selection.is_empty() {
-            return self.delete_selection();
-        }
-
-        let current = self.selection.head();
-        let mut transaction = self.document.transaction();
-        if !forward
-            && let Some(cursor) = transaction
-                .unwrap_blockquote_at_start(current)
-                .map_err(EditorError::Document)?
-        {
-            return self.dispatch_cursor_edit(transaction.finish(), cursor, None, None);
-        }
-        if !forward
-            && transaction
-                .reset_text_block_at_start(current)
-                .map_err(EditorError::Document)?
-        {
-            return self.dispatch_cursor_edit(transaction.finish(), current, None, None);
-        }
-
-        let adjacent = if by_word {
-            self.document.adjacent_word_position(current, forward)
-        } else if forward {
-            self.document.next_cursor_position(current)
-        } else {
-            self.document.previous_cursor_position(current)
-        }
-        .map_err(EditorError::Document)?;
-
-        let Some(adjacent) = adjacent else {
-            return Ok(());
-        };
-        if !self
-            .document
-            .same_text_container(current, adjacent)
-            .map_err(EditorError::Document)?
-        {
-            return Ok(());
-        }
-        let at_boundary = self
-            .document
-            .cursor_at_paragraph_boundary(current, forward)
-            .map_err(EditorError::Document)?;
-
-        let cursor = if at_boundary {
-            let join_offset = if forward {
-                current.utf16_offset() + 1
-            } else {
-                current.utf16_offset() - 1
-            };
-
-            transaction
-                .join_paragraphs(Position::from_utf16_offset(join_offset))
-                .map_err(EditorError::Document)?;
-
-            if forward { current } else { adjacent }
-        } else {
-            let (from, to) = if forward {
-                (current, adjacent)
-            } else {
-                (adjacent, current)
-            };
-
-            transaction
-                .delete_range(from, to)
-                .map_err(EditorError::Document)?;
-
-            from
-        };
-
-        self.dispatch_cursor_edit(transaction.finish(), cursor, None, None)
-    }
-
     fn dispatch_cursor_edit(
         &mut self,
         result: TransactionResult,
@@ -811,7 +737,16 @@ impl EditorState {
             self.stored_marks.clone()
         };
 
-        self.dispatch_transaction(transaction.finish(), self.selection, stored_marks)
+        let result = transaction.finish();
+
+        // This candidate was created from the current document, and this
+        // command preserves selection. No steps and unchanged stored marks
+        // therefore mean there is nothing to commit.
+        if !result.has_document_change() && stored_marks == self.stored_marks {
+            return Ok(());
+        }
+
+        self.dispatch_transaction(result, self.selection, stored_marks)
     }
 
     /// Wraps selected top-level paragraphs in one blockquote.
@@ -2841,5 +2776,159 @@ mod tests {
         }
 
         assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn matching_block_conversion_preserves_context_marks_and_redo() {
+        for kind in ["paragraph", "heading", "code_block"] {
+            let block = if kind == "heading" {
+                serde_json::json!({
+                    "type": "heading",
+                    "attrs": {"level": 1},
+                    "content": [{"type": "text", "text": "A"}]
+                })
+            } else {
+                serde_json::json!({
+                    "type": kind,
+                    "content": [{"type": "text", "text": "A"}]
+                })
+            };
+
+            let document = Document::from_json(
+                &serde_json::json!({
+                    "type": "doc",
+                    "content": [block]
+                })
+                .to_string(),
+            )
+            .expect("valid document");
+
+            let mut editor = EditorState::new(document).expect("valid editor");
+
+            editor.insert_text("x").expect("create history");
+            editor.undo().expect("create redo entry");
+
+            if kind != "code_block" {
+                editor.toggle_mark(Mark::Strong).expect("set stored mark");
+            }
+
+            let original = editor.document().to_json().expect("serialize original");
+
+            let selection = editor.selection();
+            let stored_marks = editor.stored_marks().map(|marks| marks.to_vec());
+            let can_undo = editor.can_undo();
+            let can_redo = editor.can_redo();
+            let context = editor.composition_context();
+
+            match kind {
+                "paragraph" => editor.set_paragraph(),
+                "heading" => editor.set_heading(1),
+                "code_block" => editor.set_code_block(),
+                _ => unreachable!(),
+            }
+            .expect("matching type is a no-op");
+
+            assert_eq!(
+                editor.document().to_json().expect("serialize document"),
+                original,
+            );
+            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.stored_marks(), stored_marks.as_deref(),);
+            assert_eq!(editor.can_undo(), can_undo);
+            assert_eq!(editor.can_redo(), can_redo);
+            assert!(editor.is_composition_context_current(&context));
+        }
+    }
+
+    #[test]
+    fn metadata_only_commit_updates_marks_without_recording_document_history() {
+        let document = Document::empty().expect("empty document");
+        let mut editor = EditorState::new(document).expect("valid editor");
+
+        editor.insert_text("x").expect("create history");
+        editor.undo().expect("create redo entry");
+
+        let original = editor.document().to_json().expect("serialize original");
+
+        let selection = editor.selection();
+        let can_undo = editor.can_undo();
+        let can_redo = editor.can_redo();
+        let context = editor.composition_context();
+
+        let result = editor.document().transaction().finish();
+
+        assert!(!result.has_document_change());
+
+        editor
+            .dispatch_transaction(result, selection, Some(vec![Mark::Strong]))
+            .expect("commit stored marks");
+
+        assert_eq!(
+            editor.document().to_json().expect("serialize document"),
+            original,
+        );
+        assert_eq!(editor.selection(), selection);
+        assert_eq!(editor.stored_marks(), Some(&[Mark::Strong][..]),);
+        assert_eq!(editor.can_undo(), can_undo);
+        assert_eq!(editor.can_redo(), can_redo);
+        assert!(!editor.is_composition_context_current(&context));
+    }
+
+    #[test]
+    fn failed_cursor_commit_preserves_state_and_typing_group() {
+        let document = Document::empty().expect("empty document");
+        let mut editor = EditorState::new(document).expect("valid editor");
+
+        let start = Instant::now();
+
+        editor.insert_text_at("A", start).expect("first input");
+
+        let original = editor.document().to_json().expect("serialize original");
+
+        let selection = editor.selection();
+        let stored_marks = editor.stored_marks().map(|marks| marks.to_vec());
+        let can_undo = editor.can_undo();
+        let can_redo = editor.can_redo();
+        let context = editor.composition_context();
+
+        let mut transaction = editor.document().transaction();
+
+        transaction
+            .insert_text(selection.head(), "B")
+            .expect("modify candidate");
+
+        let result = transaction.finish();
+
+        assert!(result.has_document_change());
+
+        let error = editor.dispatch_cursor_edit(result, Position::from_utf16_offset(0), None, None);
+
+        assert!(matches!(
+            error,
+            Err(EditorError::Document(DocumentError::InvalidPosition {
+                position: 0
+            }))
+        ));
+
+        assert_eq!(
+            editor.document().to_json().expect("serialize document"),
+            original,
+        );
+        assert_eq!(editor.selection(), selection);
+        assert_eq!(editor.stored_marks(), stored_marks.as_deref(),);
+        assert_eq!(editor.can_undo(), can_undo);
+        assert_eq!(editor.can_redo(), can_redo);
+        assert!(editor.is_composition_context_current(&context));
+
+        editor
+            .insert_text_at("C", start + Duration::from_millis(100))
+            .expect("continue typing");
+
+        assert_eq!(editor.document().text(), "AC");
+
+        editor.undo().expect("undo the preserved typing group");
+
+        assert_eq!(editor.document().text(), "");
+        assert!(!editor.can_undo());
     }
 }

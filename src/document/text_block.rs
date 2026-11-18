@@ -1,6 +1,6 @@
 use prosemirror::{
-    dynamic::DynamicNode,
-    model::{Node, NodeType},
+    dynamic::{DynamicNode, types::Dyn},
+    model::{Node, NodeType, ResolvedPos},
 };
 
 use super::DocumentError;
@@ -81,6 +81,7 @@ pub(super) struct TextBlockSource<'a> {
     pub(super) parent: &'a DynamicNode,
     pub(super) parent_content_start: usize,
     pub(super) depth: usize,
+    pub(super) index_in_parent: usize,
     before: usize,
 }
 
@@ -128,6 +129,48 @@ impl TextBlockSource<'_> {
 
         Ok(EditingContext { kind, blockquote })
     }
+
+    /// Resolves one text block without collecting the document's text blocks.
+    ///
+    /// Call inside the document's schema scope. This is a local structural
+    /// query, not a whole-document support or grapheme-boundary validation.
+    pub(super) fn resolve(
+        root: &DynamicNode,
+        offset: usize,
+    ) -> Result<TextBlockSource<'_>, DocumentError> {
+        let resolved = ResolvedPos::<Dyn>::resolve(root, offset)
+            .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
+
+        let depth = resolved.depth;
+
+        if depth == 0 || !resolved.node(depth).is_textblock() {
+            return Err(DocumentError::InvalidPosition { position: offset });
+        }
+
+        // Apply the discovery rules to this path, not unrelated siblings.
+        for ancestor_depth in 1..=depth {
+            let node = resolved.node(ancestor_depth);
+
+            if !node.is_block() || node.is_atom() {
+                return Err(DocumentError::InvalidDocument(
+                    "text block discovery encountered unsupported structural content".to_owned(),
+                ));
+            }
+        }
+
+        let before = resolved
+            .before(depth)
+            .ok_or(DocumentError::InvalidPosition { position: offset })?;
+
+        Ok(TextBlockSource {
+            node: resolved.node(depth),
+            parent: resolved.node(depth - 1),
+            parent_content_start: resolved.start(depth - 1),
+            depth,
+            index_in_parent: resolved.index(depth - 1),
+            before,
+        })
+    }
 }
 
 /// Visits text blocks in document order without flattening their positions.
@@ -141,14 +184,7 @@ pub(super) fn editing_context_at(
     root: &DynamicNode,
     offset: usize,
 ) -> Result<EditingContext, DocumentError> {
-    let blocks = text_blocks(root)?;
-
-    let source = blocks
-        .iter()
-        .find(|source| source.content_start() <= offset && offset <= source.content_end())
-        .ok_or(DocumentError::InvalidPosition { position: offset })?;
-
-    source.editing_context()
+    TextBlockSource::resolve(root, offset)?.editing_context()
 }
 
 pub(super) fn ensure_editable_range(
@@ -217,6 +253,7 @@ fn collect_children<'a>(
                 parent,
                 parent_content_start: content_start,
                 depth,
+                index_in_parent: index,
                 before,
             });
         } else {
@@ -380,6 +417,130 @@ mod tests {
                     text_blocks(node),
                     Err(DocumentError::InvalidDocument(_))
                 ));
+            },
+        );
+    }
+
+    #[test]
+    fn local_text_block_query_does_not_enable_nested_quote_editing() {
+        with_document(
+            serde_json::json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "blockquote",
+                        "content": [
+                            {
+                                "type": "blockquote",
+                                "content": [
+                                    {
+                                        "type": "paragraph",
+                                        "content": [
+                                            {
+                                                "type": "text",
+                                                "text": "A"
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }),
+            |node| {
+                let source = TextBlockSource::resolve(node, 3).expect("resolve nested paragraph");
+
+                assert_eq!(source.depth, 3);
+                assert_eq!(source.before(), 2);
+                assert_eq!(source.content_start(), 3);
+                assert_eq!(source.content_end(), 4);
+
+                assert!(source.editing_context().is_err());
+                assert!(editing_context_at(node, 3).is_err());
+            },
+        );
+    }
+
+    #[test]
+    fn local_text_block_query_matches_discovered_structure() {
+        with_document(
+            serde_json::json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "paragraph"
+                    },
+                    {
+                        "type": "blockquote",
+                        "content": [
+                            {
+                                "type": "paragraph",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "A😀"
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "paragraph"
+                            }
+                        ]
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Z"
+                            }
+                        ]
+                    }
+                ]
+            }),
+            |node| {
+                let blocks = text_blocks(node).expect("discover text blocks");
+
+                for expected in &blocks {
+                    for offset in expected.content_start()..=expected.content_end() {
+                        let actual =
+                            TextBlockSource::resolve(node, offset).expect("resolve text block");
+
+                        assert!(std::ptr::eq(actual.node, expected.node));
+                        assert!(std::ptr::eq(actual.parent, expected.parent));
+
+                        assert_eq!(actual.depth, expected.depth);
+                        assert_eq!(actual.index_in_parent, expected.index_in_parent,);
+                        assert_eq!(actual.before(), expected.before());
+
+                        assert_eq!(actual.parent_content_start, expected.parent_content_start,);
+
+                        assert_eq!(actual.content_start(), expected.content_start(),);
+
+                        assert_eq!(actual.content_end(), expected.content_end(),);
+
+                        assert_eq!(
+                            actual.editing_context().expect("supported context"),
+                            expected.editing_context().expect("supported context"),
+                        );
+                    }
+                }
+
+                for offset in 0..=node.content_size() {
+                    let is_text_position = blocks.iter().any(|block| {
+                        block.content_start() <= offset && offset <= block.content_end()
+                    });
+
+                    if !is_text_position {
+                        assert!(
+                            TextBlockSource::resolve(node, offset).is_err(),
+                            "structural boundary {offset}",
+                        );
+                    }
+                }
+
+                assert!(TextBlockSource::resolve(node, node.content_size() + 1,).is_err());
             },
         );
     }

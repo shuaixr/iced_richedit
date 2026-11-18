@@ -2,6 +2,7 @@ mod blockquote;
 mod cache;
 mod code_block;
 mod code_join;
+mod container_cache;
 mod cross_block_ime;
 mod heading;
 mod support;

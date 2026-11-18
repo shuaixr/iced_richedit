@@ -1,7 +1,8 @@
 use crate::document::{
-    DocumentError, Mark, ParagraphView, Position, TextSelection,
+    ContainerView, DocumentError, Mark, ParagraphView, Position, TextSelection,
     schema::DocumentSchema,
-    text_block::{editing_context_at, ensure_editable_range, text_blocks},
+    structure::{TextBlockRelation, text_block_relation},
+    text_block::{TextBlockSource, ensure_editable_range, text_blocks},
     transaction::Transaction,
     view::{MarkedRange, append_text_run},
 };
@@ -274,20 +275,17 @@ impl Document {
         position: Position,
         forward: bool,
     ) -> Result<bool, DocumentError> {
-        self.validate_selection(TextSelection::cursor(position))?;
-
         let offset = position.utf16_offset();
 
         self.schema.scope(|| {
-            let resolved = ResolvedPos::<Dyn>::resolve(&self.node, offset)
-                .map_err(|_| DocumentError::InvalidPosition { position: offset })?;
+            let source = TextBlockSource::resolve(&self.node, offset)?;
 
-            editing_context_at(&self.node, offset)?;
+            source.editing_context()?;
 
             let boundary = if forward {
-                resolved.end(resolved.depth)
+                source.content_end()
             } else {
-                resolved.start(resolved.depth)
+                source.content_start()
             };
 
             Ok(offset == boundary)
@@ -390,18 +388,35 @@ impl Document {
 
         Ok((text, runs))
     }
+
     pub(crate) fn paragraph_views(&self) -> Result<Vec<ParagraphView>, DocumentError> {
         self.schema.scope(|| {
             let blocks = text_blocks(&self.node)?;
             let mut views = Vec::with_capacity(blocks.len());
 
+            // Containers are contiguous in the current supported projection.
+            // Share metadata within this snapshot, not across document edits.
+            let mut current_container: Option<Arc<ContainerView>> = None;
+
             for source in blocks {
                 let context = source.editing_context()?;
                 let kind = context.kind;
 
-                let blockquote = context
-                    .blockquote
-                    .map(|before| before..before + source.parent.node_size());
+                let container = if let Some(before) = context.blockquote {
+                    let range = before..before + source.parent.node_size();
+
+                    if current_container
+                        .as_ref()
+                        .is_none_or(|container| container.range() != &range)
+                    {
+                        current_container = Some(Arc::new(ContainerView::blockquote(range)));
+                    }
+
+                    current_container.clone()
+                } else {
+                    current_container = None;
+                    None
+                };
 
                 let (text, runs) = self.paragraph_text_runs(source.node)?;
 
@@ -412,8 +427,8 @@ impl Document {
                     kind,
                 );
 
-                if let Some(range) = blockquote {
-                    view = view.with_blockquote(range);
+                if let Some(container) = container {
+                    view = view.with_container(container);
                 }
 
                 views.push(view);
@@ -610,12 +625,11 @@ impl Document {
             .ok_or_else(|| {
                 DocumentError::InvalidDocument("composition end paragraph is missing".to_owned())
             })?;
-
-        let blockquote = views[first].blockquote();
+        let container = views[first].container();
 
         if views[first..=last]
             .iter()
-            .any(|view| view.blockquote() != blockquote)
+            .any(|view| view.container() != container)
         {
             return Err(DocumentError::InvalidDocument(
                 "composition across blockquote boundaries is not supported yet".to_owned(),
@@ -668,11 +682,13 @@ impl Document {
         right: Position,
     ) -> Result<bool, DocumentError> {
         self.schema.scope(|| {
-            let left = editing_context_at(&self.node, left.utf16_offset())?;
+            let relation =
+                text_block_relation(&self.node, left.utf16_offset(), right.utf16_offset())?;
 
-            let right = editing_context_at(&self.node, right.utf16_offset())?;
-
-            Ok(left.blockquote == right.blockquote)
+            Ok(matches!(
+                relation,
+                TextBlockRelation::SameBlock | TextBlockRelation::SiblingBlocks
+            ))
         })
     }
 }

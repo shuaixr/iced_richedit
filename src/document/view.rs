@@ -1,8 +1,8 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::document::{DocumentError, Mark, TextBlockKind, TextSelection};
+use crate::document::{ContainerView, DocumentError, Mark, TextBlockKind, TextSelection};
 
 use super::Position;
 
@@ -75,7 +75,7 @@ pub(crate) struct ParagraphView {
     runs: Vec<MarkedRange>,
     lines: Vec<Range<usize>>,
     kind: TextBlockKind,
-    blockquote: Option<Range<usize>>,
+    container: Option<Arc<ContainerView>>,
     composition: Option<CompositionMap>,
 }
 
@@ -99,7 +99,7 @@ impl ParagraphView {
         Self {
             kind,
             start,
-            blockquote: None,
+            container: None,
             text,
             runs,
             lines,
@@ -107,12 +107,12 @@ impl ParagraphView {
         }
     }
 
-    pub(crate) fn blockquote(&self) -> Option<&Range<usize>> {
-        self.blockquote.as_ref()
+    pub(crate) fn container(&self) -> Option<&ContainerView> {
+        self.container.as_deref()
     }
 
-    pub(super) fn with_blockquote(mut self, range: Range<usize>) -> Self {
-        self.blockquote = Some(range);
+    pub(super) fn with_container(mut self, container: Arc<ContainerView>) -> Self {
+        self.container = Some(container);
         self
     }
 
@@ -408,7 +408,7 @@ impl ParagraphView {
 
         Ok(Self {
             kind: first.kind,
-            blockquote: first.blockquote.clone(),
+            container: first.container.clone(),
             start: first.start,
             text,
             runs,

@@ -89,7 +89,7 @@ fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
         assert_eq!(item.origin.x, PADDING + BLOCKQUOTE_INDENT);
 
         let view = item.view.as_ref().expect("quoted paragraph");
-        assert!(view.blockquote().is_some());
+        assert!(view.container().is_some());
 
         let caret = state
             .caret_bounds(view.start())
@@ -113,8 +113,8 @@ fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
         .as_ref()
         .expect("separate quote paragraph");
 
-    assert_eq!(first.blockquote(), second.blockquote());
-    assert_ne!(first.blockquote(), separate.blockquote());
+    assert_eq!(first.container(), second.container());
+    assert_ne!(first.container(), separate.container());
 
     let lines = state.blockquote_bounds();
 
