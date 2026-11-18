@@ -130,3 +130,92 @@ fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
     assert_eq!(lines[1].y, state.paragraphs[3].origin.y);
     assert_eq!(lines[1].height, state.paragraphs[3].height);
 }
+#[test]
+fn quoted_heading_combines_existing_title_style_with_container_layout() {
+    use iced::advanced::text::Paragraph as _;
+
+    fn run(
+        editor: &EditorState,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+    ) {
+        let mut widget = RichEdit::<()>::new(editor)
+            .width(Length::Fixed(400.0))
+            .height(Length::Fixed(300.0))
+            .on_action(|_| ());
+
+        <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+            &mut widget,
+            tree,
+            renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+        );
+
+        assert!(!tree.state.downcast_ref::<State>().has_error);
+    }
+
+    let renderer = iced::Renderer::new(Default::default());
+
+    let document = Document::from_json(
+        &json!({
+            "type": "doc",
+            "content": [{
+                "type": "heading",
+                "attrs": {"level": 1},
+                "content": [{"type": "text", "text": "Title"}]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("valid document");
+
+    let mut editor = EditorState::new(document).expect("valid editor");
+    let mut tree = new_tree(&editor);
+
+    run(&editor, &mut tree, &renderer);
+
+    let (size, line_height, height) = {
+        let state = tree.state.downcast_ref::<State>();
+        let item = &state.paragraphs[0];
+
+        (
+            item.paragraph.size(),
+            item.paragraph.line_height(),
+            item.height,
+        )
+    };
+
+    editor.set_blockquote().expect("quote heading");
+    run(&editor, &mut tree, &renderer);
+
+    let state = tree.state.downcast_ref::<State>();
+    let item = &state.paragraphs[0];
+    let view = item.view.as_ref().expect("heading view");
+
+    assert_eq!(item.paragraph.size(), size);
+    assert_eq!(item.paragraph.line_height(), line_height);
+    assert_eq!(item.height, height);
+
+    assert_eq!(item.origin.x, PADDING + BLOCKQUOTE_INDENT);
+    assert_eq!(
+        item.paragraph.bounds().width,
+        400.0 - PADDING * 2.0 - BLOCKQUOTE_INDENT,
+    );
+
+    assert_eq!(
+        view.kind(),
+        crate::document::TextBlockKind::Heading { level: 1 },
+    );
+
+    let caret = state
+        .caret_bounds(view.start())
+        .expect("quoted heading caret");
+
+    assert_eq!(caret.y, item.origin.y);
+
+    let lines = state.blockquote_bounds();
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].height, item.height);
+    assert_eq!(lines[0].x, PADDING + BLOCKQUOTE_LINE_OFFSET);
+}

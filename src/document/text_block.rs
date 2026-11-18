@@ -47,6 +47,10 @@ impl TextBlockKind {
             )),
         }
     }
+
+    pub(super) fn is_quoted_text(self) -> bool {
+        matches!(self, Self::Paragraph | Self::Heading { .. })
+    }
 }
 
 pub(super) fn ensure_inline_formatting_allowed(
@@ -115,13 +119,13 @@ impl TextBlockSource<'_> {
             2 if self.parent.r#type().name() == "blockquote"
                 && !self.parent.is_atom()
                 && !self.parent.r#type().is_isolating()
-                && kind == TextBlockKind::Paragraph =>
+                && kind.is_quoted_text() =>
             {
                 Some(self.parent_content_start - 1)
             }
             _ => {
                 return Err(DocumentError::InvalidDocument(
-                    "editing supports top-level text blocks and single-level quoted paragraphs"
+                    "editing supports top-level text blocks and single-level quoted paragraphs or headings"
                         .to_owned(),
                 ));
             }

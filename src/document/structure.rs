@@ -151,11 +151,9 @@ impl<'a> TextBlockBoundary<'a> {
         let left_kind = TextBlockKind::from_node(left)?;
         let right_kind = TextBlockKind::from_node(right)?;
 
-        if inside_blockquote
-            && (left_kind != TextBlockKind::Paragraph || right_kind != TextBlockKind::Paragraph)
-        {
+        if inside_blockquote && (!left_kind.is_quoted_text() || !right_kind.is_quoted_text()) {
             return Err(DocumentError::TransformFailed(
-                "joining inside a blockquote currently requires paragraphs".to_owned(),
+                "joining inside a blockquote currently requires paragraphs or headings".to_owned(),
             ));
         }
 

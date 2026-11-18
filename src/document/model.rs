@@ -154,7 +154,7 @@ impl Document {
         selection: TextSelection,
         mark: &Mark,
     ) -> Result<bool, DocumentError> {
-        self.validate_selection(selection)?;
+        self.ensure_composition_allowed(selection)?;
 
         if selection.is_empty() {
             return Ok(false);
@@ -600,7 +600,7 @@ impl Document {
         cursor_byte: Option<usize>,
         stored_marks: Option<&[Mark]>,
     ) -> Result<Vec<ParagraphView>, DocumentError> {
-        self.validate_selection(selection)?;
+        self.ensure_composition_allowed(selection)?;
 
         let mut views = self.paragraph_views()?;
 
@@ -691,11 +691,79 @@ impl Document {
             ))
         })
     }
+
+    /// Keeps quoted composition preview and commit on the same support boundary.
+    ///
+    /// Top-level mixed-kind composition retains its existing behavior.
+    pub(crate) fn ensure_composition_allowed(
+        &self,
+        selection: TextSelection,
+    ) -> Result<(), DocumentError> {
+        self.validate_selection(selection)?;
+
+        if selection.is_empty() {
+            return Ok(());
+        }
+
+        let from = selection.from().utf16_offset();
+        let to = selection.to().utf16_offset();
+
+        self.schema.scope(|| {
+               let first = TextBlockSource::resolve(&self.node, from)?
+                   .editing_context()?;
+
+               let last = TextBlockSource::resolve(&self.node, to)?
+                   .editing_context()?;
+
+               if first.blockquote.is_none() && last.blockquote.is_none() {
+                   return Ok(());
+               }
+
+               if first.blockquote != last.blockquote {
+                   return Err(DocumentError::InvalidDocument(
+                       "composition across blockquote boundaries is not supported yet"
+                           .to_owned(),
+                   ));
+               }
+
+               let mixed_kind_error = || {
+                   DocumentError::InvalidDocument(
+                       "composition across different text block kinds inside a blockquote is not supported yet"
+                           .to_owned(),
+                   )
+               };
+
+               if first.kind != last.kind {
+                   return Err(mixed_kind_error());
+               }
+
+               for source in text_blocks(&self.node)? {
+                   if !source.is_touched_by(from, to) {
+                       continue;
+                   }
+
+                   let context = source.editing_context()?;
+
+                   if context.blockquote != first.blockquote {
+                       return Err(DocumentError::InvalidDocument(
+                           "composition across blockquote boundaries is not supported yet"
+                               .to_owned(),
+                       ));
+                   }
+
+                   if context.kind != first.kind {
+                       return Err(mixed_kind_error());
+                   }
+               }
+
+               Ok(())
+           })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::document::{DocumentError, Mark, Position};
+    use crate::document::{DocumentError, Mark, Position, TextSelection};
 
     use super::Document;
 
@@ -939,5 +1007,57 @@ mod tests {
         );
 
         assert_eq!(document.to_json().expect("serialize document"), original);
+    }
+
+    #[test]
+    fn quoted_heading_composition_preview_uses_the_commit_support_boundary() {
+        let document = Document::from_json(
+            &serde_json::json!({
+                "type": "doc",
+                "content": [{
+                    "type": "blockquote",
+                    "content": [
+                        {
+                            "type": "heading",
+                            "attrs": {"level": 2},
+                            "content": [{"type": "text", "text": "AB"}]
+                        },
+                        {
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "CD"}]
+                        }
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("valid document");
+
+        let mixed = TextSelection::new(
+            Position::from_utf16_offset(7),
+            Position::from_utf16_offset(3),
+        );
+
+        assert!(
+            document
+                .composition_paragraph_views(mixed, "X", Some(1), None,)
+                .is_err()
+        );
+
+        let single = TextSelection::new(
+            Position::from_utf16_offset(4),
+            Position::from_utf16_offset(2),
+        );
+
+        let views = document
+            .composition_paragraph_views(single, "中", Some(3), None)
+            .expect("preview inside heading");
+
+        assert_eq!(views[0].text(), "中");
+        assert_eq!(
+            views[0].kind(),
+            crate::document::TextBlockKind::Heading { level: 2 },
+        );
+        assert!(views[0].container().is_some());
     }
 }

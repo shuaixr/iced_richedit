@@ -678,7 +678,11 @@ impl EditorState {
             self.invalidate_composition_context();
             return Ok(());
         }
-
+        if !self.selection.is_empty() {
+            self.document
+                .ensure_composition_allowed(self.selection)
+                .map_err(EditorError::Document)?;
+        }
         self.paste_text(text)
     }
 
@@ -749,9 +753,10 @@ impl EditorState {
         self.dispatch_transaction(result, self.selection, stored_marks)
     }
 
-    /// Wraps selected top-level paragraphs in one blockquote.
+    /// Removes the entire top-level blockquote touched by the selection.
     ///
-    /// Existing blockquotes and other block types are rejected.
+    /// The blockquote must contain only paragraphs and headings, and the
+    /// selection must not touch any other top-level block.
     pub fn set_blockquote(&mut self) -> Result<(), EditorError> {
         let mut transaction = self.document.transaction();
 

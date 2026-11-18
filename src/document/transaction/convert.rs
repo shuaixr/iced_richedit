@@ -105,22 +105,31 @@ impl Transaction {
     ) -> Result<Vec<ConversionTarget>, DocumentError> {
         let mut targets = Vec::new();
         let mut selected = false;
+        let mut selected_container = None;
 
         for source in text_blocks(&self.transform.doc)? {
             if !source.is_touched_by(from, to) {
                 continue;
             }
 
-            if source.depth != 1 {
+            let context = source.editing_context()?;
+
+            if selected && selected_container != context.blockquote {
                 return Err(DocumentError::TransformFailed(
-                    "block conversion currently requires top-level text blocks".to_owned(),
+                    "block conversion across container boundaries is not supported".to_owned(),
                 ));
             }
 
+            if context.blockquote.is_some() && !kind.is_quoted_text() {
+                return Err(DocumentError::TransformFailed(
+                    "quoted text blocks can only be converted to paragraphs or headings".to_owned(),
+                ));
+            }
+
+            selected_container = context.blockquote;
             selected = true;
 
-            let source_kind = TextBlockKind::from_node(source.node)?;
-
+            let source_kind = context.kind;
             source
                 .node
                 .check()

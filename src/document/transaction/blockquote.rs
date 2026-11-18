@@ -8,13 +8,15 @@ use prosemirror::{
 
 use super::Transaction;
 use crate::document::{
-    Document, DocumentError, Position, TextSelection, structure::selected_top_level_blocks,
-    text_block::TextBlockSource, transaction::container::ContainerBoundaryChange,
+    Document, DocumentError, Position, TextBlockKind, TextSelection,
+    structure::selected_top_level_blocks, text_block::TextBlockSource,
+    transaction::container::ContainerBoundaryChange,
 };
-struct QuotedParagraph {
+struct QuotedTextBlock {
     before: usize,
     quote: DynamicNode,
     index: usize,
+    kind: TextBlockKind,
     content_start: usize,
     content_end: usize,
 }
@@ -31,19 +33,19 @@ impl Transaction {
             let mut children = Vec::with_capacity(blocks.len());
 
             for (_, node) in &blocks {
-                ensure_paragraph(node)?;
+                ensure_quoted_text_block(node)?;
                 children.push(node.clone());
             }
 
             let (before, first) = blocks.first().ok_or_else(|| {
                 DocumentError::TransformFailed(
-                    "blockquote wrapping requires at least one paragraph".to_owned(),
+                    "blockquote wrapping requires at least one text block".to_owned(),
                 )
             })?;
 
             let (last_before, last) = blocks.last().ok_or_else(|| {
                 DocumentError::TransformFailed(
-                    "blockquote wrapping requires at least one paragraph".to_owned(),
+                    "blockquote wrapping requires at least one text block".to_owned(),
                 )
             })?;
 
@@ -111,13 +113,13 @@ impl Transaction {
                     DocumentError::InvalidDocument("blockquote child is missing".to_owned())
                 })?;
 
-                ensure_paragraph(child)?;
+                ensure_quoted_text_block(child)?;
                 children.push(child.clone());
             }
 
             if children.is_empty() {
                 return Err(DocumentError::TransformFailed(
-                    "removing a blockquote requires paragraph content".to_owned(),
+                    "removing a blockquote requires paragraph or heading content".to_owned(),
                 ));
             }
 
@@ -152,10 +154,10 @@ impl Transaction {
     }
 
     // Called inside the transaction's schema scope.
-    fn quoted_paragraph(
+    fn quoted_text_block(
         &self,
         position: Position,
-    ) -> Result<Option<QuotedParagraph>, DocumentError> {
+    ) -> Result<Option<QuotedTextBlock>, DocumentError> {
         let source = TextBlockSource::resolve(&self.transform.doc, position.utf16_offset())?;
 
         let context = source.editing_context()?;
@@ -164,7 +166,8 @@ impl Transaction {
             return Ok(None);
         };
 
-        Ok(Some(QuotedParagraph {
+        Ok(Some(QuotedTextBlock {
+            kind: context.kind,
             before,
             quote: source.parent.clone(),
             index: source.index_in_parent,
@@ -180,11 +183,13 @@ impl Transaction {
         let schema = Arc::clone(&self.schema);
 
         schema.scope(|| {
-            let Some(info) = self.quoted_paragraph(position)? else {
+            let Some(info) = self.quoted_text_block(position)? else {
                 return Ok(None);
             };
 
-            if info.content_start != info.content_end || info.index + 1 != info.quote.child_count()
+            if info.kind != TextBlockKind::Paragraph
+                || info.content_start != info.content_end
+                || info.index + 1 != info.quote.child_count()
             {
                 return Ok(None);
             }
@@ -199,7 +204,7 @@ impl Transaction {
                     DocumentError::InvalidDocument("blockquote child is missing".to_owned())
                 })?;
 
-                ensure_paragraph(child)?;
+                ensure_quoted_text_block(child)?;
 
                 if index == info.index {
                     tail = Some(child.clone());
@@ -252,7 +257,7 @@ impl Transaction {
         let schema = Arc::clone(&self.schema);
 
         schema.scope(|| {
-            let Some(info) = self.quoted_paragraph(position)? else {
+            let Some(info) = self.quoted_text_block(position)? else {
                 return Ok(None);
             };
 
@@ -267,16 +272,18 @@ impl Transaction {
     }
 }
 
-fn ensure_paragraph(node: &DynamicNode) -> Result<(), DocumentError> {
-    if node.r#type().name() != "paragraph"
-        || !node.is_textblock()
-        || node.is_atom()
-        || node.r#type().is_isolating()
-    {
+fn ensure_quoted_text_block(node: &DynamicNode) -> Result<(), DocumentError> {
+    if !node.is_textblock() || node.is_atom() || node.r#type().is_isolating() {
         return Err(DocumentError::TransformFailed(
-            "blockquote commands currently require non-atomic, \
-                non-isolating paragraphs"
-                .to_owned(),
+            "blockquote commands require non-atomic, non-isolating text blocks".to_owned(),
+        ));
+    }
+
+    let kind = TextBlockKind::from_node(node)?;
+
+    if !kind.is_quoted_text() {
+        return Err(DocumentError::TransformFailed(
+            "blockquote commands currently require paragraphs or headings".to_owned(),
         ));
     }
 

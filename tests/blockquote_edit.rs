@@ -242,19 +242,6 @@ fn wrapping_mixed_blocks_is_atomic_and_preserves_redo_and_context() {
     let unsupported = [
         (
             json!({
-                "type": "heading",
-                "attrs": {
-                    "level": 2
-                },
-                "content": [{
-                    "type": "text",
-                    "text": "B"
-                }]
-            }),
-            5,
-        ),
-        (
-            json!({
                 "type": "code_block",
                 "content": [{
                     "type": "text",
