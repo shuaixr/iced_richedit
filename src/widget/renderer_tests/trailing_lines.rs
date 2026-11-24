@@ -1,5 +1,6 @@
 use super::super::{LINE_HEIGHT, PADDING, PARAGRAPH_SPACING, RichEdit, State};
 use super::support::{current_paragraph, new_tree};
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
     document::{Document, Position, TextSelection},
     editor::EditorState,
@@ -48,14 +49,14 @@ fn trailing_editor(
 fn layout_trailing(
     editor: &EditorState,
     tree: &mut Tree,
-    renderer: &iced::Renderer,
+    renderer: &TestRenderer,
     width: f32,
     height: f32,
 ) {
     let mut widget = RichEdit::<()>::new(editor)
         .width(Length::Fixed(width))
         .height(Length::Fixed(height));
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         tree,
         renderer,
@@ -66,7 +67,7 @@ fn layout_trailing(
 
 #[test]
 fn trailing_hard_break_rows_support_carets_hit_testing_and_navigation() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     for (kind, level, line_height) in [
         ("paragraph", 0, 24.0),
         ("heading", 1, 48.0),
@@ -136,7 +137,7 @@ fn trailing_hard_break_rows_support_carets_hit_testing_and_navigation() {
 
 #[test]
 fn wrapped_text_reserves_the_final_empty_row_after_resize_and_reveals_it() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     for (kind, level, line_height) in [("paragraph", 0, 24.0), ("heading", 2, 42.0)] {
         let editor = trailing_editor(kind, level, &"MMMM iii ".repeat(12), 2, true);
         let end = editor.selection().head();
@@ -171,7 +172,7 @@ fn wrapped_text_reserves_the_final_empty_row_after_resize_and_reveals_it() {
 
 #[test]
 fn selection_marks_the_empty_paragraph_ending_but_not_an_unselected_tail() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let editor = trailing_editor("paragraph", 0, "A", 1, true);
     let mut tree = new_tree(&editor);
     layout_trailing(&editor, &mut tree, &renderer, 400.0, 200.0);
@@ -204,7 +205,7 @@ fn selection_marks_the_empty_paragraph_ending_but_not_an_unselected_tail() {
 
 #[test]
 fn complete_plain_layouts_and_empty_blocks_do_not_gain_an_extra_row() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     for (node, cursor, expected_height) in [
         (json!({"type":"paragraph"}), 1, 24.0),
         (json!({"type":"heading", "attrs":{"level":1}}), 1, 48.0),
@@ -231,7 +232,7 @@ fn complete_plain_layouts_and_empty_blocks_do_not_gain_an_extra_row() {
 
 #[test]
 fn trailing_preedit_newline_has_a_caret_and_closing_preedit_removes_the_row() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let editor = trailing_editor("paragraph", 0, "A", 0, false);
     let original = editor.document().to_json().expect("serialize");
     let mut tree = new_tree(&editor);
@@ -273,7 +274,7 @@ fn trailing_preedit_newline_has_a_caret_and_closing_preedit_removes_the_row() {
 
 #[test]
 fn code_conversion_and_history_keep_tail_geometry_in_sync() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     for heading in [false, true] {
         let document = Document::from_json(&json!({
             "type":"doc", "content":[{"type":"code_block", "content":[{"type":"text", "text":"A\n\n"}]}]

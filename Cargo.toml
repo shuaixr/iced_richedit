@@ -16,6 +16,9 @@ prosemirror = "=0.5.2"
 serde_json = "1"
 unicode-segmentation = "1.13.3"
 
+[dev-dependencies]
+iced_tiny_skia = { git = "https://github.com/iced-rs/iced.git", rev = "cd04b74ca7073766f654535d6e72c452ef749d07" }
+
 [features]
 renderer-tests = ["iced/tiny-skia"]
 example-basic = ["iced/fira-sans"]

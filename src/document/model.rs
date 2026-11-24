@@ -154,7 +154,7 @@ impl Document {
         selection: TextSelection,
         mark: &Mark,
     ) -> Result<bool, DocumentError> {
-        self.ensure_composition_allowed(selection)?;
+        self.validate_selection(selection)?;
 
         if selection.is_empty() {
             return Ok(false);

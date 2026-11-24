@@ -2,6 +2,7 @@ use super::super::{LINE_HEIGHT, PADDING, RichEdit, State, TEXT_SIZE};
 use super::support::{
     BLUE, SAMPLE, current_paragraph, new_tree, run_sample_layout, selected_editor,
 };
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
     document::{Document, Position, TextSelection},
     editor::EditorState,
@@ -13,7 +14,7 @@ use iced::{
 
 #[test]
 fn code_block_changes_rebuild_layout_and_use_full_width_background() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let ordinary = selected_editor();
 
     let code = EditorState::new(
@@ -98,7 +99,7 @@ fn code_block_changes_rebuild_layout_and_use_full_width_background() {
 }
 #[test]
 fn code_block_empty_trailing_and_wrapped_lines_keep_background_and_caret_geometry() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     for text in [String::new(), "A\n\nB\n".to_owned(), "W".repeat(200)] {
         let content = if text.is_empty() {
@@ -138,7 +139,7 @@ fn code_block_empty_trailing_and_wrapped_lines_keep_background_and_caret_geometr
         let mut tree = new_tree(&editor);
         let mut widget = RichEdit::<()>::new(&editor);
 
-        <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+        <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
             &mut widget,
             &mut tree,
             &renderer,

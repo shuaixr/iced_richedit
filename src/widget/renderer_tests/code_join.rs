@@ -1,5 +1,6 @@
 use super::super::{LINE_HEIGHT, PADDING, PARAGRAPH_SPACING, RichEdit, State};
 use super::support::new_tree;
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
     document::{Document, Position, TextSelection},
     editor::EditorState,
@@ -26,7 +27,7 @@ fn code_boundary_join_removes_the_block_gap_and_history_restores_backgrounds() {
     editor
         .set_selection(TextSelection::cursor(Position::from_utf16_offset(5)))
         .expect("second code start");
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut tree = new_tree(&editor);
 
     for stage in 0..4 {
@@ -39,7 +40,7 @@ fn code_boundary_join_removes_the_block_gap_and_history_restores_backgrounds() {
         let mut widget = RichEdit::<()>::new(&editor)
             .width(Length::Fixed(400.0))
             .height(Length::Fixed(200.0));
-        <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+        <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
             &mut widget,
             &mut tree,
             &renderer,

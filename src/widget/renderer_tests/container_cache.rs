@@ -1,5 +1,6 @@
 use super::super::{BLOCKQUOTE_INDENT, PADDING, RichEdit, State};
 use super::support::new_tree;
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
     document::{Document, Position, TextSelection},
     editor::EditorState,
@@ -62,13 +63,13 @@ fn quoted_editor() -> EditorState {
     ]))
 }
 
-fn layout_editor(editor: &EditorState, tree: &mut Tree, renderer: &iced::Renderer) {
+fn layout_editor(editor: &EditorState, tree: &mut Tree, renderer: &TestRenderer) {
     let mut widget = RichEdit::<()>::new(editor)
         .width(Length::Fixed(WIDTH))
         .height(Length::Fixed(HEIGHT))
         .on_action(|_| ());
 
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         tree,
         renderer,
@@ -79,7 +80,7 @@ fn layout_editor(editor: &EditorState, tree: &mut Tree, renderer: &iced::Rendere
 }
 
 /// Compares reused layout against a fresh layout without composition.
-fn assert_matches_fresh(editor: &EditorState, tree: &Tree, renderer: &iced::Renderer) {
+fn assert_matches_fresh(editor: &EditorState, tree: &Tree, renderer: &TestRenderer) {
     let mut fresh_tree = new_tree(editor);
     layout_editor(editor, &mut fresh_tree, renderer);
 
@@ -104,7 +105,7 @@ fn assert_matches_fresh(editor: &EditorState, tree: &Tree, renderer: &iced::Rend
 
 #[test]
 fn document_offset_changes_reuse_quoted_text_and_update_position_mapping() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = quoted_editor();
     let mut tree = new_tree(&editor);
 
@@ -153,7 +154,7 @@ fn document_offset_changes_reuse_quoted_text_and_update_position_mapping() {
 
 #[test]
 fn quote_width_changes_match_fresh_layout_after_wrap_and_unwrap() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     let mut editor = editor_with(json!([
         {
@@ -217,7 +218,7 @@ fn quote_width_changes_match_fresh_layout_after_wrap_and_unwrap() {
 
 #[test]
 fn selection_changes_reuse_quoted_paragraph_buffers() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = quoted_editor();
 
     editor
@@ -249,7 +250,7 @@ fn selection_changes_reuse_quoted_paragraph_buffers() {
 
 #[test]
 fn quote_preedit_cursor_changes_reuse_text_and_cancellation_restores_geometry() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = quoted_editor();
 
     editor

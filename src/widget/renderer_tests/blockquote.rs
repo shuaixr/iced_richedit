@@ -2,6 +2,7 @@ use super::super::{
     BLOCKQUOTE_INDENT, BLOCKQUOTE_LINE_OFFSET, BLOCKQUOTE_LINE_WIDTH, PADDING, RichEdit, State,
 };
 use super::support::new_tree;
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{document::Document, editor::EditorState};
 use iced::{
     Length, Size,
@@ -11,7 +12,7 @@ use serde_json::json;
 
 #[test]
 fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     let document = Document::from_json(
         &json!({
@@ -70,7 +71,7 @@ fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
         .width(Length::Fixed(400.0))
         .height(Length::Fixed(300.0));
 
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         &mut tree,
         &renderer,
@@ -134,17 +135,13 @@ fn blockquote_layout_indents_paragraphs_and_groups_each_quote_separately() {
 fn quoted_heading_combines_existing_title_style_with_container_layout() {
     use iced::advanced::text::Paragraph as _;
 
-    fn run(
-        editor: &EditorState,
-        tree: &mut iced::advanced::widget::Tree,
-        renderer: &iced::Renderer,
-    ) {
+    fn run(editor: &EditorState, tree: &mut iced::advanced::widget::Tree, renderer: &TestRenderer) {
         let mut widget = RichEdit::<()>::new(editor)
             .width(Length::Fixed(400.0))
             .height(Length::Fixed(300.0))
             .on_action(|_| ());
 
-        <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+        <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
             &mut widget,
             tree,
             renderer,
@@ -154,7 +151,7 @@ fn quoted_heading_combines_existing_title_style_with_container_layout() {
         assert!(!tree.state.downcast_ref::<State>().has_error);
     }
 
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     let document = Document::from_json(
         &json!({

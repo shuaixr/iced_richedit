@@ -1,5 +1,6 @@
 use super::super::{LINE_HEIGHT, RichEdit, State, TEXT_SIZE};
 use super::support::{BLUE, current_paragraph, new_tree, run_sample_layout, selected_editor};
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{document::Document, editor::EditorState};
 use iced::{
     Size,
@@ -8,7 +9,7 @@ use iced::{
 
 #[test]
 fn heading_type_and_level_changes_update_cached_metrics() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = selected_editor();
     let mut tree = new_tree(&editor);
 
@@ -48,7 +49,7 @@ fn heading_type_and_level_changes_update_cached_metrics() {
 }
 #[test]
 fn empty_heading_uses_its_own_line_height_and_caret_geometry() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     let mut editor =
         EditorState::new(Document::empty().expect("valid document")).expect("valid editor");
@@ -58,7 +59,7 @@ fn empty_heading_uses_its_own_line_height_and_caret_geometry() {
     let mut tree = new_tree(&editor);
     let mut widget = RichEdit::<()>::new(&editor);
 
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         &mut tree,
         &renderer,

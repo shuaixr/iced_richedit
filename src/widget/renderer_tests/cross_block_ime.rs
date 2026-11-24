@@ -1,5 +1,6 @@
 use super::super::{LINE_HEIGHT, RichEdit, State};
 use super::support::new_tree;
+use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
     document::{Document, Mark, Position, TextPosition, TextSelection},
     editor::EditorState,
@@ -92,13 +93,13 @@ fn cross_block_editor(reverse: bool) -> EditorState {
     editor
 }
 
-fn layout_editor(editor: &EditorState, tree: &mut Tree, renderer: &iced::Renderer) {
+fn layout_editor(editor: &EditorState, tree: &mut Tree, renderer: &TestRenderer) {
     let mut widget = RichEdit::<()>::new(editor)
         .width(Length::Fixed(400.0))
         .height(Length::Fixed(240.0))
         .on_action(|_| ());
 
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         tree,
         renderer,
@@ -280,7 +281,7 @@ fn cross_block_projection_rejects_invalid_preedit_cursor_boundaries() {
 
 #[test]
 fn cross_block_preedit_updates_layout_and_cancellation_restores_original_views() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     for reverse in [false, true] {
         let editor = cross_block_editor(reverse);
@@ -383,7 +384,7 @@ fn cross_block_preedit_updates_layout_and_cancellation_restores_original_views()
 
 #[test]
 fn cross_block_composition_commit_matches_preview_and_is_one_history_event() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
 
     for reverse in [false, true] {
         let mut editor = cross_block_editor(reverse);
@@ -451,7 +452,7 @@ fn cross_block_composition_commit_matches_preview_and_is_one_history_event() {
 
 #[test]
 fn changing_selection_discards_cross_block_preedit_and_stale_commit() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = cross_block_editor(false);
 
     let original = editor.document().to_json().expect("serialize original");

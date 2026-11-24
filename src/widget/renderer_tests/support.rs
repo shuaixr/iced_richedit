@@ -7,9 +7,14 @@ use iced::{
     Color, Length, Size,
     advanced::{Widget, graphics::text::Paragraph, layout, widget::Tree},
 };
+pub(super) type TestRenderer = iced_tiny_skia::Renderer;
 
 pub(super) const SAMPLE: &str = "MMMM iii";
 pub(super) const BLUE: Color = Color::from_rgb8(0, 102, 204);
+
+pub(super) fn new_renderer() -> TestRenderer {
+    TestRenderer::new(Default::default())
+}
 
 pub(super) fn selected_editor() -> EditorState {
     let document = Document::from_json(
@@ -42,13 +47,13 @@ pub(super) fn selected_editor() -> EditorState {
 pub(super) fn new_tree(editor: &EditorState) -> Tree {
     let widget = RichEdit::<()>::new(editor);
 
-    Tree::new::<(), iced::Theme, iced::Renderer>(&widget)
+    Tree::new::<(), iced::Theme, TestRenderer>(&widget)
 }
 
 pub(super) fn run_sample_layout(
     editor: &EditorState,
     tree: &mut Tree,
-    renderer: &iced::Renderer,
+    renderer: &TestRenderer,
     color: Color,
 ) {
     let mut widget = RichEdit::<()>::new(editor)
@@ -56,7 +61,7 @@ pub(super) fn run_sample_layout(
         .height(Length::Fixed(200.0))
         .link_color(color);
 
-    <RichEdit<'_, ()> as Widget<(), iced::Theme, iced::Renderer>>::layout(
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
         &mut widget,
         tree,
         renderer,

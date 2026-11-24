@@ -1,6 +1,7 @@
 use super::super::State;
 use super::support::{BLUE, current_paragraph, new_tree, run_sample_layout, selected_editor};
 use crate::document::Mark;
+use crate::widget::renderer_tests::support::new_renderer;
 use iced::{
     Color,
     advanced::graphics::text::cosmic_text::{Color as GlyphColor, Family, Weight as GlyphWeight},
@@ -10,7 +11,7 @@ const RED: Color = Color::from_rgb8(204, 51, 51);
 
 #[test]
 fn unchanged_content_and_style_reuse_the_paragraph() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let editor = selected_editor();
     let mut tree = new_tree(&editor);
 
@@ -26,7 +27,7 @@ fn unchanged_content_and_style_reuse_the_paragraph() {
 }
 #[test]
 fn strong_changes_rebuild_layout_without_changing_text() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = selected_editor();
     let mut tree = new_tree(&editor);
 
@@ -46,7 +47,7 @@ fn strong_changes_rebuild_layout_without_changing_text() {
 }
 #[test]
 fn code_changes_update_font_and_background_ranges() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = selected_editor();
     let mut tree = new_tree(&editor);
 
@@ -97,7 +98,7 @@ fn code_changes_update_font_and_background_ranges() {
 }
 #[test]
 fn link_changes_update_color_and_underline_ranges() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = selected_editor();
     let mut tree = new_tree(&editor);
 
@@ -152,7 +153,7 @@ fn link_changes_update_color_and_underline_ranges() {
 }
 #[test]
 fn link_color_changes_rebuild_layout_without_document_changes() {
-    let renderer = iced::Renderer::new(Default::default());
+    let renderer = new_renderer();
     let mut editor = selected_editor();
 
     editor
