@@ -1,5 +1,5 @@
 use iced_richedit::{
-    document::{Document, Position, TextSelection},
+    document::{Document, Mark, Position, TextSelection},
     editor::EditorState,
 };
 use serde_json::{Value, json};
@@ -348,4 +348,106 @@ fn quoted_composition_commits_single_heading_and_rejects_mixed_kinds() {
     );
 
     assert_round_trip(&mut editor, original, selection);
+}
+#[test]
+fn mixed_quoted_blocks_allow_mark_toggling_but_reject_composition() {
+    for reverse in [false, true] {
+        for partially_marked in [false, true] {
+            let mut children = vec![paragraph("A"), heading(2, "B")];
+
+            // Existing helpers create strong text. Start with either
+            // unmarked text or only the first block marked.
+            for (index, child) in children.iter_mut().enumerate() {
+                if !partially_marked || index == 1 {
+                    child["content"][0]
+                        .as_object_mut()
+                        .expect("text node")
+                        .remove("marks");
+                }
+            }
+
+            let mut editor = editor_with(vec![quote(children)]);
+
+            let selection = if reverse {
+                TextSelection::new(position(6), position(2))
+            } else {
+                TextSelection::new(position(2), position(6))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("mixed quoted selection");
+
+            let original = document_json(&editor);
+
+            editor
+                .toggle_mark(Mark::Strong)
+                .expect("mark mixed paragraph and heading");
+
+            let fully_marked = json!({
+                "type": "doc",
+                "content": [quote(vec![
+                    paragraph("A"),
+                    heading(2, "B"),
+                ])]
+            });
+
+            assert_eq!(document_json(&editor), fully_marked);
+            assert_eq!(editor.selection(), selection);
+            assert_round_trip(&mut editor, original, selection);
+
+            editor
+                .toggle_mark(Mark::Strong)
+                .expect("remove mark from fully marked mixed selection");
+
+            let mut unmarked_children = vec![paragraph("A"), heading(2, "B")];
+
+            for child in &mut unmarked_children {
+                child["content"][0]
+                    .as_object_mut()
+                    .expect("text node")
+                    .remove("marks");
+            }
+
+            let unmarked = json!({
+                "type": "doc",
+                "content": [quote(unmarked_children)]
+            });
+
+            assert_eq!(document_json(&editor), unmarked);
+            assert_eq!(editor.selection(), selection);
+
+            assert_round_trip(&mut editor, fully_marked.clone(), selection);
+
+            // Leave a redo entry pending so a rejected composition must
+            // preserve more than just the current document.
+            editor.undo().expect("restore marked text and create redo");
+
+            assert_eq!(document_json(&editor), fully_marked);
+            assert_eq!(editor.selection(), selection);
+            assert!(editor.can_redo());
+
+            let before = document_json(&editor);
+            let stored_marks = editor.stored_marks().map(|marks| marks.to_vec());
+            let context = editor.composition_context();
+            let can_undo = editor.can_undo();
+            let can_redo = editor.can_redo();
+
+            assert!(editor.commit_composition("中").is_err());
+
+            assert_eq!(document_json(&editor), before);
+            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.stored_marks(), stored_marks.as_deref());
+            assert_eq!(editor.can_undo(), can_undo);
+            assert_eq!(editor.can_redo(), can_redo);
+            assert!(editor.is_composition_context_current(&context));
+
+            editor
+                .redo()
+                .expect("rejected composition preserves usable redo");
+
+            assert_eq!(document_json(&editor), unmarked);
+            assert_eq!(editor.selection(), selection);
+        }
+    }
 }
