@@ -15,7 +15,7 @@ const HISTOGRAM_UPPER_BOUNDS_US: [u64; 10] = [
 ];
 const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_UPPER_BOUNDS_US.len() + 1;
 const REPORT_SCHEMA_VERSION: u32 = 2;
-const INSTRUMENTATION_REVISION: u32 = 1;
+const INSTRUMENTATION_REVISION: u32 = 2;
 
 /// A bounded set of CPU timing categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -289,6 +289,65 @@ impl Diagnostics {
         *session.counters.entry(counter).or_default() += 1;
     }
 
+    /// Records an accepted, nonzero vertical wheel input after applying it.
+    ///
+    /// Offsets use logical pixels. The observation time is taken after
+    /// updating the scroll position, not at operating-system input arrival.
+    ///
+    /// Use one recorder for one RichEdit widget when correlating scrolling
+    /// with draw observations.
+    pub(crate) fn observe_scroll(
+        &self,
+        lines: bool,
+        raw_delta_y: f32,
+        requested_delta_y: f32,
+        before_y: f32,
+        after_y: f32,
+    ) {
+        let mut session = self.session.borrow_mut();
+
+        let Some(started_at) = session.started_at else {
+            return;
+        };
+
+        if !raw_delta_y.is_finite()
+            || !requested_delta_y.is_finite()
+            || !before_y.is_finite()
+            || !after_y.is_finite()
+        {
+            return;
+        }
+
+        let offset = started_at.elapsed();
+
+        session.scroll.observe_input(ScrollInputSample {
+            offset,
+            lines,
+            raw_delta_y,
+            requested_delta_y,
+            before_y,
+            after_y,
+        });
+    }
+
+    /// Associates pending scroll updates with a visible widget draw entry.
+    ///
+    /// This does not measure rendering completion or presentation.
+    pub(crate) fn observe_scroll_draw(&self) {
+        let mut session = self.session.borrow_mut();
+
+        let Some(started_at) = session.started_at else {
+            return;
+        };
+
+        if session.scroll.pending.is_none() {
+            return;
+        }
+
+        let offset = started_at.elapsed();
+        session.scroll.observe_draw(offset);
+    }
+
     /// Returns a JSON report without changing the recording state.
     ///
     /// Unobserved timings and counters are omitted. Percentiles describe
@@ -462,6 +521,30 @@ impl Diagnostics {
             "timings": timings,
             "operations": operations,
             "counters": counters,
+            "scroll": {
+                "measurement_contract": {
+                    "recorder_scope": "one_RichEdit_widget_per_recorder",
+                    "time_unit": "milliseconds",
+                    "position_unit": "logical_pixels",
+                    "observation_start": "after_wheel_scroll_position_update",
+                    "observation_end": "next_widget_draw_entry_with_viewport_intersection",
+                    "input_interval_includes_user_idle": true,
+                    "draw_without_pending_scroll_is_not_sampled": true,
+                    "unchanged_scroll_position_does_not_create_pending_update": true,
+                    "multiple_updates_before_draw": "retain_first_and_latest_update_times",
+                    "updates_per_draw": "number_of_position_updates_associated_with_one_draw",
+                    "pending_at_snapshot": "updates_not_yet_associated_with_a_draw",
+                    "recent_input_capacity": RECENT_SAMPLE_CAPACITY,
+                    "duration_statistics": "same_contract_as_sampling_and_timing_statistics",
+                    "not_measured": [
+                        "operating_system_input_delivery_delay",
+                        "render_completion",
+                        "presentation_latency",
+                        "actual_frames_per_second"
+                    ]
+                },
+                "observations": session.scroll.snapshot(elapsed)
+            },
             "layout_context": {
                 "viewport": session.viewport.as_ref().map(ViewportStats::snapshot),
                 "projected_blocks": session.projected_blocks.as_ref().map(CountRange::snapshot),
@@ -508,6 +591,146 @@ impl Diagnostics {
     }
 }
 
+#[derive(Debug)]
+struct ScrollInputSample {
+    offset: Duration,
+    lines: bool,
+    raw_delta_y: f32,
+    requested_delta_y: f32,
+    before_y: f32,
+    after_y: f32,
+}
+
+impl ScrollInputSample {
+    fn snapshot(&self) -> Value {
+        json!({
+            "offset_ms": milliseconds(self.offset),
+            "unit": if self.lines { "lines" } else { "pixels" },
+            "raw_delta_y": self.raw_delta_y,
+            "requested_delta_y_logical_px": self.requested_delta_y,
+            "before_y_logical_px": self.before_y,
+            "after_y_logical_px": self.after_y,
+            "actual_delta_y_logical_px":
+                f64::from(self.after_y) - f64::from(self.before_y),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PendingScroll {
+    first: Duration,
+    latest: Duration,
+    updates: usize,
+}
+
+#[derive(Debug, Default)]
+struct ScrollStats {
+    line_inputs: u64,
+    pixel_inputs: u64,
+    position_updates: u64,
+    unchanged_inputs: u64,
+    previous_input: Option<Duration>,
+    pending: Option<PendingScroll>,
+    input_intervals: TimingStats,
+    first_update_to_draw: TimingStats,
+    latest_update_to_draw: TimingStats,
+    updates_per_draw: Option<CountRange>,
+    recent_inputs: VecDeque<ScrollInputSample>,
+}
+
+impl ScrollStats {
+    fn observe_input(&mut self, sample: ScrollInputSample) {
+        if sample.lines {
+            self.line_inputs += 1;
+        } else {
+            self.pixel_inputs += 1;
+        }
+
+        if let Some(previous) = self.previous_input {
+            self.input_intervals
+                .record(sample.offset - previous, Some(previous));
+        }
+
+        self.previous_input = Some(sample.offset);
+
+        if sample.before_y != sample.after_y {
+            self.position_updates += 1;
+
+            match &mut self.pending {
+                Some(pending) => {
+                    pending.latest = sample.offset;
+                    pending.updates += 1;
+                }
+                None => {
+                    self.pending = Some(PendingScroll {
+                        first: sample.offset,
+                        latest: sample.offset,
+                        updates: 1,
+                    });
+                }
+            }
+        } else {
+            self.unchanged_inputs += 1;
+        }
+
+        if self.recent_inputs.len() == RECENT_SAMPLE_CAPACITY {
+            self.recent_inputs.pop_front();
+        }
+
+        self.recent_inputs.push_back(sample);
+    }
+
+    fn observe_draw(&mut self, offset: Duration) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+
+        self.first_update_to_draw
+            .record(offset - pending.first, Some(pending.first));
+
+        self.latest_update_to_draw
+            .record(offset - pending.latest, Some(pending.latest));
+
+        match &mut self.updates_per_draw {
+            Some(stats) => stats.observe(pending.updates),
+            None => {
+                self.updates_per_draw = Some(CountRange::new(pending.updates));
+            }
+        }
+    }
+
+    fn snapshot(&self, elapsed: Duration) -> Value {
+        let recent_inputs: Vec<Value> = self
+            .recent_inputs
+            .iter()
+            .map(ScrollInputSample::snapshot)
+            .collect();
+
+        let pending = self.pending.as_ref().map(|pending| {
+            json!({
+                "updates": pending.updates,
+                "first_update_offset_ms": milliseconds(pending.first),
+                "latest_update_offset_ms": milliseconds(pending.latest),
+                "first_update_age_ms": milliseconds(elapsed.saturating_sub(pending.first)),
+                "latest_update_age_ms": milliseconds(elapsed.saturating_sub(pending.latest)),
+            })
+        });
+
+        json!({
+            "line_inputs": self.line_inputs,
+            "pixel_inputs": self.pixel_inputs,
+            "position_updates": self.position_updates,
+            "unchanged_inputs": self.unchanged_inputs,
+            "input_interval": self.input_intervals.snapshot(),
+            "first_update_to_draw": self.first_update_to_draw.snapshot(),
+            "latest_update_to_draw": self.latest_update_to_draw.snapshot(),
+            "updates_per_draw": self.updates_per_draw.as_ref().map(CountRange::snapshot),
+            "pending_at_snapshot": pending,
+            "recent_inputs": recent_inputs,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct MeasurementSession {
     generation: u64,
@@ -518,6 +741,7 @@ struct MeasurementSession {
     counters: BTreeMap<Counter, u64>,
     viewport: Option<ViewportStats>,
     projected_blocks: Option<CountRange>,
+    scroll: ScrollStats,
     invalid_viewport_observations: u64,
 }
 

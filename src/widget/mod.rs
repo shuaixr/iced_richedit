@@ -604,6 +604,11 @@ where
             return;
         };
 
+        #[cfg(feature = "perf-diagnostics")]
+        if let Some(diagnostics) = self.diagnostics {
+            diagnostics.observe_scroll_draw();
+        }
+
         let state = tree.state.downcast_ref::<State>();
         let palette = theme.palette();
 
@@ -1026,7 +1031,7 @@ where
                 }
 
                 let delta_y = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => -*y * LINE_HEIGHT * 3.0,
+                    mouse::ScrollDelta::Lines { y, .. } => -*y * LINE_HEIGHT * 1.0,
                     mouse::ScrollDelta::Pixels { y, .. } => -*y,
                 };
 
@@ -1034,7 +1039,28 @@ where
                     return;
                 }
 
-                if state.scroll_by(delta_y, bounds.height) {
+                #[cfg(feature = "perf-diagnostics")]
+                let previous_scroll_y = state.scroll_y;
+
+                let moved = state.scroll_by(delta_y, bounds.height);
+
+                #[cfg(feature = "perf-diagnostics")]
+                if let Some(diagnostics) = self.diagnostics {
+                    let (lines, raw_delta_y) = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => (true, *y),
+                        mouse::ScrollDelta::Pixels { y, .. } => (false, *y),
+                    };
+
+                    diagnostics.observe_scroll(
+                        lines,
+                        raw_delta_y,
+                        delta_y,
+                        previous_scroll_y,
+                        state.scroll_y,
+                    );
+                }
+
+                if moved {
                     shell.capture_event();
                     shell.request_redraw();
                 }
