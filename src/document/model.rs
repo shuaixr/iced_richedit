@@ -1,8 +1,13 @@
 use crate::document::{
-    ContainerView, DocumentError, Mark, ParagraphView, Position, TextSelection,
+    ContainerView, DocumentError, Mark, ParagraphView, Position, TextBlockKind, TextSelection,
+    container::ListView,
+    list::{
+        ListItemContext, ListItemRelation, ListItemSource, ensure_supported_item,
+        list_item_relation,
+    },
     schema::DocumentSchema,
     structure::{TextBlockRelation, text_block_relation},
-    text_block::{TextBlockSource, ensure_editable_range, text_blocks},
+    text_block::{TextBlockSource, ensure_editable_range, inline_kind_at, text_blocks},
     transaction::Transaction,
     view::{MarkedRange, append_text_run},
 };
@@ -251,7 +256,7 @@ impl Document {
                 }
             };
             for source in text_blocks(&self.node)? {
-                source.editing_context()?;
+                inline_kind_at(&self.node, source.content_start())?;
 
                 let text = Self::navigation_text(source.node)?;
                 let content_start = source.content_start();
@@ -280,7 +285,7 @@ impl Document {
         self.schema.scope(|| {
             let source = TextBlockSource::resolve(&self.node, offset)?;
 
-            source.editing_context()?;
+            inline_kind_at(&self.node, offset)?;
 
             let boundary = if forward {
                 source.content_end()
@@ -394,28 +399,65 @@ impl Document {
             let blocks = text_blocks(&self.node)?;
             let mut views = Vec::with_capacity(blocks.len());
 
-            // Containers are contiguous in the current supported projection.
-            // Share metadata within this snapshot, not across document edits.
-            let mut current_container: Option<Arc<ContainerView>> = None;
+            let mut current_quote: Option<Arc<ContainerView>> = None;
+            let mut current_list: Option<Arc<ListView>> = None;
 
             for source in blocks {
-                let context = source.editing_context()?;
-                let kind = context.kind;
+                let (kind, container) = if source.depth == 3 {
+                    let item = ListItemSource::resolve(&self.node, source.content_start())?;
 
-                let container = if let Some(before) = context.blockquote {
-                    let range = before..before + source.parent.node_size();
+                    let list_range =
+                        item.list.before..item.list.before + item.list.node.node_size();
 
-                    if current_container
-                        .as_ref()
-                        .is_none_or(|container| container.range() != &range)
-                    {
-                        current_container = Some(Arc::new(ContainerView::blockquote(range)));
+                    let needs_list = current_list.as_ref().is_none_or(|list| {
+                        list.range() != &list_range || list.kind() != item.list.kind
+                    });
+
+                    if needs_list {
+                        current_list = Some(Arc::new(ListView::new(
+                            item.list.kind,
+                            list_range,
+                            item.list.node.child_count(),
+                        )));
                     }
 
-                    current_container.clone()
+                    let list = Arc::clone(
+                        current_list
+                            .as_ref()
+                            .expect("current list metadata was created"),
+                    );
+
+                    let item_range = item.before..item.before + item.item.node_size();
+
+                    current_quote = None;
+
+                    (
+                        TextBlockKind::Paragraph,
+                        Some(Arc::new(ContainerView::in_list(
+                            item_range, item.index, list,
+                        ))),
+                    )
                 } else {
-                    current_container = None;
-                    None
+                    let context = source.editing_context()?;
+                    current_list = None;
+
+                    let container = if let Some(before) = context.blockquote {
+                        let range = before..before + source.parent.node_size();
+
+                        if current_quote
+                            .as_ref()
+                            .is_none_or(|container| container.range() != &range)
+                        {
+                            current_quote = Some(Arc::new(ContainerView::blockquote(range)));
+                        }
+
+                        current_quote.clone()
+                    } else {
+                        current_quote = None;
+                        None
+                    };
+
+                    (context.kind, container)
                 };
 
                 let (text, runs) = self.paragraph_text_runs(source.node)?;
@@ -444,13 +486,89 @@ impl Document {
     ) -> Result<(), DocumentError> {
         self.validate_selection(selection)?;
 
-        self.schema.scope(|| {
-            ensure_editable_range(
-                &self.node,
-                selection.from().utf16_offset(),
-                selection.to().utf16_offset(),
-            )
-        })
+        let first = self.list_item_context(selection.from())?;
+        let last = self.list_item_context(selection.to())?;
+
+        match (first, last) {
+            (Some(_), Some(_)) => self.schema.scope(|| {
+                let from = selection.from().utf16_offset();
+                let to = selection.to().utf16_offset();
+
+                match list_item_relation(&self.node, from, to)? {
+                    ListItemRelation::SameItem => Ok(()),
+                    ListItemRelation::SiblingItems => {
+                        let first = ListItemSource::resolve(&self.node, from)?;
+
+                        // A structural replacement validates the complete
+                        // list, including unselected remaining items.
+                        for index in 0..first.list.node.child_count() {
+                            let item = first.list.node.maybe_child(index).ok_or_else(|| {
+                                DocumentError::InvalidDocument("list item is missing".to_owned())
+                            })?;
+
+                            ensure_supported_item(item)?;
+                        }
+
+                        Ok(())
+                    }
+                    ListItemRelation::DifferentLists => Err(DocumentError::TransformFailed(
+                        "text replacement across different lists is not supported".to_owned(),
+                    )),
+                }
+            }),
+            (None, None) => self.schema.scope(|| {
+                ensure_editable_range(
+                    &self.node,
+                    selection.from().utf16_offset(),
+                    selection.to().utf16_offset(),
+                )
+            }),
+
+            (Some(_), None) => self.schema.scope(|| {
+                let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
+
+                let last = TextBlockSource::resolve(&self.node, selection.to().utf16_offset())?;
+
+                let list_end = first
+                    .list
+                    .before
+                    .checked_add(first.list.node.node_size())
+                    .ok_or_else(|| {
+                        DocumentError::TransformFailed("list boundary position overflow".to_owned())
+                    })?;
+
+                if last.depth != 1
+                    || last.node.r#type().name() != "paragraph"
+                    || last.content_start().checked_sub(1) != Some(list_end)
+                {
+                    return Err(DocumentError::TransformFailed(
+                        "replacement must end in the paragraph immediately after the list"
+                            .to_owned(),
+                    ));
+                }
+
+                if last.node.is_atom() || last.node.r#type().is_isolating() {
+                    return Err(DocumentError::TransformFailed(
+                        "replacement requires a non-atomic, non-isolating paragraph".to_owned(),
+                    ));
+                }
+
+                last.node.check().map_err(DocumentError::InvalidDocument)?;
+
+                for index in 0..first.list.node.child_count() {
+                    let item = first.list.node.maybe_child(index).ok_or_else(|| {
+                        DocumentError::InvalidDocument("list item is missing".to_owned())
+                    })?;
+
+                    ensure_supported_item(item)?;
+                }
+
+                Ok(())
+            }),
+            _ => Err(DocumentError::TransformFailed(
+                "text replacement across list and non-list containers is not supported".to_owned(),
+            )),
+        }
     }
 
     pub(crate) fn full_selection(&self) -> Result<TextSelection, DocumentError> {
@@ -600,7 +718,7 @@ impl Document {
         cursor_byte: Option<usize>,
         stored_marks: Option<&[Mark]>,
     ) -> Result<Vec<ParagraphView>, DocumentError> {
-        self.ensure_composition_allowed(selection)?;
+        self.ensure_composition_text_allowed(selection, preedit)?;
 
         let mut views = self.paragraph_views()?;
 
@@ -625,15 +743,49 @@ impl Document {
             .ok_or_else(|| {
                 DocumentError::InvalidDocument("composition end paragraph is missing".to_owned())
             })?;
-        let container = views[first].container();
 
-        if views[first..=last]
-            .iter()
-            .any(|view| view.container() != container)
+        let list_projection = if let Some(first_item) = views[first]
+            .container()
+            .and_then(|container| container.list_item())
         {
-            return Err(DocumentError::InvalidDocument(
-                "composition across blockquote boundaries is not supported yet".to_owned(),
-            ));
+            let last_item = views[last]
+                .container()
+                .and_then(|container| container.list_item())
+                .ok_or_else(|| {
+                    DocumentError::InvalidDocument(
+                        "list composition end item is missing".to_owned(),
+                    )
+                })?;
+
+            if first_item.list().range() != last_item.list().range() {
+                return Err(DocumentError::InvalidDocument(
+                    "composition must stay within one list".to_owned(),
+                ));
+            }
+
+            let removed_items = last_item.index() - first_item.index();
+
+            Some((
+                first_item.list().kind(),
+                first_item.list().range().clone(),
+                first_item.range().start..last_item.range().end,
+                first_item.list().item_count() - removed_items,
+            ))
+        } else {
+            None
+        };
+
+        if list_projection.is_none() {
+            let container = views[first].container();
+
+            if views[first..=last]
+                .iter()
+                .any(|view| view.container() != container)
+            {
+                return Err(DocumentError::InvalidDocument(
+                    "composition across blockquote boundaries is not supported yet".to_owned(),
+                ));
+            }
         }
 
         let inherited_marks;
@@ -642,21 +794,78 @@ impl Document {
             Some(marks) => marks,
             None => {
                 inherited_marks = self.marks_at(selection.from())?;
+
                 &inherited_marks
             }
         };
 
         let preedit_marks = self.normalize_marks(preedit_marks)?;
 
-        let composed = ParagraphView::compose(
-            &views[first],
-            &views[last],
-            selection,
-            preedit,
-            cursor_byte,
-            &preedit_marks,
-        )?;
-        views.splice(first..=last, std::iter::once(composed));
+        let composed = if list_projection.is_some() {
+            ParagraphView::compose_list(
+                &views[first],
+                &views[last],
+                selection,
+                preedit,
+                cursor_byte,
+                &preedit_marks,
+            )?
+        } else {
+            vec![ParagraphView::compose(
+                &views[first],
+                &views[last],
+                selection,
+                preedit,
+                cursor_byte,
+                &preedit_marks,
+            )?]
+        };
+
+        let replacement_end = first + composed.len();
+        let additional_items = composed.len() - 1;
+
+        views.splice(first..=last, composed);
+
+        if let Some((kind, source_range, replacement_range, projected_count)) = list_projection {
+            let list = Arc::new(ListView::new(
+                kind,
+                source_range.clone(),
+                projected_count + additional_items,
+            ));
+            let mut projected_index = 0;
+
+            views = views
+                .into_iter()
+                .enumerate()
+                .map(|(view_index, view)| {
+                    let item_range = view
+                        .container()
+                        .and_then(|container| container.list_item())
+                        .filter(|item| item.list().range() == &source_range)
+                        .map(|item| item.range().clone());
+
+                    let Some(item_range) = item_range else {
+                        return view;
+                    };
+
+                    let range = if first <= view_index && view_index < replacement_end {
+                        replacement_range.clone()
+                    } else {
+                        item_range
+                    };
+
+                    let container = Arc::new(ContainerView::in_list(
+                        range,
+                        projected_index,
+                        Arc::clone(&list),
+                    ));
+
+                    projected_index += 1;
+
+                    view.with_container(container)
+                })
+                .collect();
+        }
 
         Ok(views)
     }
@@ -700,8 +909,42 @@ impl Document {
         selection: TextSelection,
     ) -> Result<(), DocumentError> {
         self.validate_selection(selection)?;
+        let first_list = self.list_item_context(selection.from())?;
 
+        let last_list = self.list_item_context(selection.to())?;
+
+        if first_list.is_some() || last_list.is_some() {
+            if first_list.is_some() != last_list.is_some() {
+                return Err(DocumentError::TransformFailed(
+                    "composition across list and non-list containers is not supported yet"
+                        .to_owned(),
+                ));
+            }
+
+            self.ensure_text_edit_allowed(selection)?;
+            return self.schema.scope(|| {
+                let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
+
+                // Preview and commit require the complete projected list
+                // to stay within the currently supported item shape.
+                for index in 0..first.list.node.child_count() {
+                    let item = first.list.node.maybe_child(index).ok_or_else(|| {
+                        DocumentError::InvalidDocument("list item is missing".to_owned())
+                    })?;
+
+                    ensure_supported_item(item)?;
+                }
+
+                Ok(())
+            });
+        }
         if selection.is_empty() {
+            self.schema.scope(|| {
+                TextBlockSource::resolve(&self.node, selection.head().utf16_offset())?
+                    .editing_context()
+                    .map(|_| ())
+            })?;
+
             return Ok(());
         }
 
@@ -758,6 +1001,69 @@ impl Document {
 
                Ok(())
            })
+    }
+
+    /// Resolves local list editing facts without enabling generic
+    /// paragraph joins or cross-item replacement.
+    pub(crate) fn list_item_context(
+        &self,
+        position: Position,
+    ) -> Result<Option<ListItemContext>, DocumentError> {
+        self.schema.scope(|| {
+            let offset = position.utf16_offset();
+            let source = TextBlockSource::resolve(&self.node, offset)?;
+
+            if source.depth != 3 {
+                return Ok(None);
+            }
+
+            let item = ListItemSource::resolve(&self.node, offset)?;
+
+            Ok(Some(ListItemContext {
+                start: Position::from_utf16_offset(item.content_start()),
+                end: Position::from_utf16_offset(item.content_end()),
+                previous_boundary: (item.index > 0)
+                    .then_some(Position::from_utf16_offset(item.before)),
+                next_boundary: (item.index + 1 < item.list.node.child_count()).then_some(
+                    Position::from_utf16_offset(item.before + item.item.node_size()),
+                ),
+            }))
+        })
+    }
+
+    /// Applies the same composition support boundary to preview and commit.
+    pub(crate) fn ensure_composition_text_allowed(
+        &self,
+        selection: TextSelection,
+        text: &str,
+    ) -> Result<(), DocumentError> {
+        self.ensure_composition_allowed(selection)?;
+
+        if self.list_item_context(selection.from())?.is_none() {
+            return Ok(());
+        }
+
+        self.schema.scope(|| {
+            let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
+
+            let last = ListItemSource::resolve(&self.node, selection.to().utf16_offset())?;
+
+            let removed_items = last.index - first.index;
+
+            let remaining_count = first.list.node.child_count() - removed_items;
+
+            let added_items = super::view::list_preedit_items(text).len() - 1;
+
+            let projected_count = remaining_count.checked_add(added_items).ok_or_else(|| {
+                DocumentError::InvalidDocument("projected list item count overflowed".to_owned())
+            })?;
+
+            if let super::list::ListKind::Ordered { order } = first.list.kind {
+                super::schema::validate_ordered_list_numbering(order, projected_count)?;
+            }
+
+            Ok(())
+        })
     }
 }
 

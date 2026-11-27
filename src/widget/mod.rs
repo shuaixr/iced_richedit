@@ -1,15 +1,20 @@
 mod container;
 mod ime;
+mod list;
 mod paste;
+mod state;
+
 #[cfg(all(test, feature = "renderer-tests"))]
 mod renderer_tests;
-mod state;
 
 use self::state::{LaidOutParagraph, State};
 use crate::{
     document::{Mark, ParagraphView, TextBlockKind, TextSelection},
     editor::{EditorAction, EditorState},
-    widget::{container::ContainerLayout, state::ObservedPreedit},
+    widget::{
+        container::ContainerLayout,
+        state::{LaidOutMarker, ObservedPreedit},
+    },
 };
 use iced::advanced::text::Paragraph as _;
 use iced::time::Instant;
@@ -313,9 +318,11 @@ fn keyboard_action(
     }
 
     let action = match key {
-        keyboard::Key::Named(Named::Enter) if !modifiers.shift() => {
-            Some(EditorAction::SplitParagraph)
-        }
+        keyboard::Key::Named(Named::Enter) => Some(if modifiers.shift() {
+            EditorAction::InsertHardBreak
+        } else {
+            EditorAction::SplitParagraph
+        }),
         keyboard::Key::Named(Named::Backspace) if !modifiers.shift() => {
             Some(EditorAction::DeleteBackward)
         }
@@ -448,8 +455,7 @@ where
             state.caret_hint = None;
             state.preferred_x = None;
         }
-        let mut previous = std::mem::take(&mut state.paragraphs).into_iter();
-
+        let previous = std::mem::take(&mut state.paragraphs);
         state.has_error = false;
         state.content_height = 0.0;
 
@@ -466,20 +472,62 @@ where
             Ok(views) => {
                 state.paragraphs.reserve(views.len());
 
+                let layouts = list::list_layouts(&views, font, &previous);
+
+                let mut lists = layouts.iter().peekable();
+                let mut previous = previous.into_iter();
+
                 let mut y = PADDING;
 
                 for view in views {
-                    let container_layout = view
+                    let list_layout = view
                         .container()
-                        .map(|container| ContainerLayout::for_kind(container.kind()));
+                        .and_then(|container| container.list_item())
+                        .map(|item| {
+                            let range = item.list().range();
 
-                    let paragraph_width = container_layout
-                        .map_or(content_width, |layout| layout.text_width(content_width));
+                            while lists
+                                .peek()
+                                .is_some_and(|layout| layout.range().end <= range.start)
+                            {
+                                lists.next();
+                            }
 
-                    let origin_x =
-                        container_layout.map_or(PADDING, |layout| layout.text_origin_x(PADDING));
+                            let layout = lists
+                                .peek()
+                                .copied()
+                                .filter(|layout| layout.range() == range)
+                                .expect("projected item has a measured list layout");
+
+                            (layout, item.index())
+                        });
+
+                    let (paragraph_width, origin_x) = match list_layout {
+                        Some((layout, _)) => (
+                            layout.text_width(content_width),
+                            layout.text_origin_x(PADDING),
+                        ),
+                        None => {
+                            let container_layout = view
+                                .container()
+                                .and_then(|container| ContainerLayout::for_kind(container.kind()));
+
+                            (
+                                container_layout.map_or(content_width, |layout| {
+                                    layout.text_width(content_width)
+                                }),
+                                container_layout
+                                    .map_or(PADDING, |layout| layout.text_origin_x(PADDING)),
+                            )
+                        }
+                    };
+
+                    let marker = list_layout.map(|(layout, index)| LaidOutMarker {
+                        paragraph: layout.marker(index).clone(),
+                        origin: layout.marker_origin(index, PADDING, y),
+                    });
+
                     let previous_item = previous.next();
-
                     // Document offsets do not affect shaping, but text and marks do.
                     let reusable = previous_item.filter(|item| {
                         !link_color_changed
@@ -528,15 +576,22 @@ where
                     let trailing_height = state::trailing_empty_line(&paragraph, &view)
                         .map_or(0.0, |(_, bounds)| bounds.y + bounds.height);
 
+                    let marker_height = marker
+                        .as_ref()
+                        .map_or(0.0, |marker| marker.paragraph.min_height());
+
                     let height = paragraph
                         .min_height()
                         .max(minimum_height)
-                        .max(trailing_height);
+                        .max(trailing_height)
+                        .max(marker_height);
+
                     state.paragraphs.push(LaidOutParagraph {
                         paragraph,
                         origin: Point::new(origin_x, y),
                         height,
                         view: Some(view),
+                        marker,
                     });
 
                     y += height + PARAGRAPH_SPACING;
@@ -555,6 +610,7 @@ where
                     origin: Point::new(PADDING, PADDING),
                     height,
                     view: None,
+                    marker: None,
                 });
             }
         }
@@ -735,6 +791,15 @@ where
                 }
             }
             for item in &state.paragraphs {
+                if let Some(marker) = &item.marker {
+                    let position = Point::new(
+                        bounds.x + marker.origin.x,
+                        bounds.y + marker.origin.y - state.scroll_y,
+                    );
+
+                    renderer.fill_paragraph(&marker.paragraph, position, color, text_clip);
+                }
+
                 let position = Point::new(
                     bounds.x + item.origin.x,
                     bounds.y + item.origin.y - state.scroll_y,
@@ -742,7 +807,6 @@ where
 
                 renderer.fill_paragraph(&item.paragraph, position, color, text_clip);
             }
-
             for (rectangle, is_link) in state.underline_bounds() {
                 let underline = Rectangle {
                     x: bounds.x + rectangle.x,
@@ -1295,22 +1359,39 @@ where
                 shell.request_input_method(&input_method);
             }
             Event::InputMethod(event) => {
+                // Lifecycle notifications may already be captured by
+                // another text widget sharing the same window.
+                //
+                // Closing always clears our local session. Opening
+                // only starts a session for an active editable widget.
                 if matches!(
                     event,
-                    input_method::Event::Preedit(..) | input_method::Event::Commit(_)
+                    input_method::Event::Opened | input_method::Event::Closed
                 ) {
-                    state.paste.cancel();
+                    let active = state.is_focused
+                        && !state.window_unfocused
+                        && !state.has_error
+                        && self.on_action.is_some();
+
+                    if matches!(event, input_method::Event::Closed) || active {
+                        let _ = state.ime.handle(event, self.editor);
+                    }
+
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+
+                    // Do not capture shared lifecycle notifications.
+                    return;
                 }
+
+                state.paste.cancel();
+
                 if !state.is_focused
                     || state.window_unfocused
                     || state.has_error
                     || shell.is_event_captured()
                 {
                     state.ime.cancel();
-
-                    if matches!(event, input_method::Event::Closed) {
-                        state.ime.close();
-                    }
 
                     shell.invalidate_layout();
                     shell.request_redraw();
@@ -1454,5 +1535,26 @@ mod tests {
         let plain = span_for_marks("plain", &[], Font::DEFAULT, Color::from_rgb8(0, 102, 204));
 
         assert_eq!(plain.color, None);
+    }
+}
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn enter_and_shift_enter_dispatch_distinct_actions() {
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+
+        let physical = keyboard::key::Physical::Code(keyboard::key::Code::Enter);
+
+        assert!(matches!(
+            keyboard_action(&key, physical, keyboard::Modifiers::default(), None,),
+            Some(EditorAction::SplitParagraph),
+        ));
+
+        assert!(matches!(
+            keyboard_action(&key, physical, keyboard::Modifiers::SHIFT, None,),
+            Some(EditorAction::InsertHardBreak),
+        ));
     }
 }

@@ -96,11 +96,17 @@ pub(super) fn trailing_empty_line(
     ))
 }
 
+pub(super) struct LaidOutMarker {
+    pub(super) paragraph: Paragraph,
+    pub(super) origin: Point,
+}
+
 pub(super) struct LaidOutParagraph {
     pub(super) paragraph: Paragraph,
     pub(super) origin: Point,
     pub(super) height: f32,
     pub(super) view: Option<ParagraphView>,
+    pub(super) marker: Option<LaidOutMarker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +203,13 @@ impl State {
             .or_else(|| self.paragraphs.last())?;
 
         let view = item.view.as_ref()?;
+
+        // The marker column and its gap belong to the item, but they
+        // do not introduce text positions. Clicking there selects the
+        // item's paragraph start, including beside wrapped body lines.
+        if item.marker.is_some() && position.x < item.origin.x {
+            return Some(view.start());
+        }
 
         if view.text().is_empty() {
             return Some(view.start());
@@ -450,6 +463,10 @@ impl State {
                 continue;
             };
 
+            if container.kind() != crate::document::ContainerKind::Blockquote {
+                continue;
+            }
+
             if let Some((previous, bounds)) = groups.last_mut()
                 && *previous == container
             {
@@ -457,7 +474,8 @@ impl State {
                 continue;
             }
 
-            let layout = super::container::ContainerLayout::for_kind(container.kind());
+            let layout = super::container::ContainerLayout::for_kind(container.kind())
+                .expect("blockquote layout is supported");
 
             groups.push((container, layout.rule_bounds(item.origin, item.height)));
         }
@@ -516,9 +534,19 @@ impl LaidOutParagraph {
     }
 
     fn caret_candidates(&self, position: Position) -> impl Iterator<Item = Rectangle> + '_ {
-        let view = self.view.as_ref();
+        let text_position = self
+            .view
+            .as_ref()
+            .and_then(|view| view.text_position(position));
 
-        let text_position = view.and_then(|view| view.text_position(position));
+        self.text_caret_candidates(text_position)
+    }
+
+    fn text_caret_candidates(
+        &self,
+        text_position: Option<TextPosition>,
+    ) -> impl Iterator<Item = Rectangle> + '_ {
+        let view = self.view.as_ref();
 
         self.paragraph
             .buffer()
@@ -718,6 +746,7 @@ impl LaidOutParagraph {
         self.paragraph
             .buffer()
             .layout_runs()
+            .filter(|run| from.line <= run.line_i && run.line_i <= to.line)
             .flat_map(|run| {
                 let y = self.origin.y + run.line_top;
                 let height = run.line_height;
@@ -775,6 +804,7 @@ impl LaidOutParagraph {
         self.paragraph
             .buffer()
             .layout_runs()
+            .filter(|run| from.line <= run.line_i && run.line_i <= to.line)
             .flat_map(|run| {
                 let thickness = run.line_height.min(1.0);
 
@@ -798,27 +828,46 @@ impl LaidOutParagraph {
     }
 
     fn composition_bounds(&self) -> Vec<Rectangle> {
-        let Some((from, to)) = self
-            .view
-            .as_ref()
-            .and_then(|view| view.composition_text_range())
-        else {
-            return Vec::new();
-        };
-
-        self.text_range_bounds(from, to)
+        self.composition_range_bounds(None)
     }
 
     fn composition_selection_bounds(&self, selection: &std::ops::Range<usize>) -> Vec<Rectangle> {
-        let Some((from, to)) = self
-            .view
-            .as_ref()
-            .and_then(|view| view.composition_selection_range(selection))
-        else {
+        self.composition_range_bounds(Some(selection))
+    }
+
+    fn composition_range_bounds(
+        &self,
+        selection: Option<&std::ops::Range<usize>>,
+    ) -> Vec<Rectangle> {
+        let Some(view) = &self.view else {
             return Vec::new();
         };
 
-        self.text_range_bounds(from, to)
+        let range = match selection {
+            Some(selection) => view.composition_selection_range(selection),
+            None => view.composition_text_range(),
+        };
+
+        let mut bounds = range
+            .map(|(from, to)| self.text_range_bounds(from, to))
+            .unwrap_or_default();
+
+        let include_break = match selection {
+            Some(selection) => view.composition_break_selected(selection),
+            None => true,
+        };
+
+        if include_break
+            && let Some(position) = view.composition_break_position()
+            && let Some(mut rectangle) = self.text_caret_candidates(Some(position)).last()
+        {
+            // Match the existing visual indication of a selected
+            // paragraph ending without selecting the list marker.
+            rectangle.width = 3.0;
+            bounds.push(rectangle);
+        }
+
+        bounds
     }
 
     fn trailing_empty_line(&self) -> Option<(usize, Rectangle)> {
@@ -900,6 +949,7 @@ mod tests {
             origin: Point::new(12.0, 20.0),
             height: 500.0,
             view: Some(view),
+            marker: None,
         };
 
         let position = (0..=text.len())
@@ -1033,6 +1083,7 @@ mod tests {
                 origin: Point::new(12.0, 12.0 + index as f32 * 40.0),
                 height: 24.0,
                 view: Some(view),
+                marker: None,
             });
         }
 

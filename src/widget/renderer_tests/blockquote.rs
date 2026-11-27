@@ -216,3 +216,56 @@ fn quoted_heading_combines_existing_title_style_with_container_layout() {
     assert_eq!(lines[0].height, item.height);
     assert_eq!(lines[0].x, PADDING + BLOCKQUOTE_LINE_OFFSET);
 }
+
+#[test]
+fn list_views_layout_with_marker_and_body_geometry() {
+    let document = Document::from_json(
+        &json!({
+            "type": "doc",
+            "content": [{
+                "type": "bullet_list",
+                "content": [{
+                    "type": "list_item",
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "A"}]
+                    }]
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("valid list model");
+
+    assert!(document.paragraph_views().is_ok());
+
+    let editor = EditorState::new(document).expect("initial selection");
+    let renderer = new_renderer();
+    let mut tree = new_tree(&editor);
+
+    let mut widget = RichEdit::<()>::new(&editor)
+        .width(Length::Fixed(400.0))
+        .height(Length::Fixed(300.0));
+
+    <RichEdit<'_, ()> as Widget<(), iced::Theme, TestRenderer>>::layout(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+    );
+
+    let state = tree.state.downcast_ref::<State>();
+
+    assert!(!state.has_error);
+    assert_eq!(state.paragraphs.len(), 1);
+
+    let item = &state.paragraphs[0];
+    let view = item.view.as_ref().expect("document view");
+    let marker = item.marker.as_ref().expect("bullet marker");
+
+    assert_eq!(view.text(), "A");
+    assert!(marker.origin.x < item.origin.x);
+    assert_eq!(marker.origin.y, item.origin.y);
+
+    assert!(state.blockquote_bounds().is_empty());
+}

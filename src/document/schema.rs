@@ -7,7 +7,7 @@ use prosemirror::{
     model::{Fragment, MarkSet, Node, NodeType},
 };
 
-use crate::document::{DocumentError, Mark, TextBlockKind};
+use crate::document::{DocumentError, Mark, TextBlockKind, list::ListKind};
 
 pub(crate) struct DocumentSchema {
     inner: DynamicSchema,
@@ -47,7 +47,7 @@ impl DocumentSchema {
         value: &serde_json::Value,
     ) -> Result<DynamicNode, DocumentError> {
         let mut value = value.clone();
-        normalize_heading_defaults(&mut value)?;
+        normalize_node_defaults(&mut value)?;
 
         self.scope(|| {
             let node = self
@@ -67,9 +67,13 @@ impl DocumentSchema {
                         return false;
                     }
 
-                    if child.r#type().name() == "heading"
-                        && let Err(error) = TextBlockKind::from_node(child)
-                    {
+                    let validation = match child.r#type().name() {
+                        "heading" => TextBlockKind::from_node(child).map(|_| ()),
+                        "ordered_list" => ordered_list_order(child).map(|_| ()),
+                        _ => Ok(()),
+                    };
+
+                    if let Err(error) = validation {
                         invalid = Some(error);
                         return false;
                     }
@@ -176,6 +180,148 @@ impl DocumentSchema {
             Ok(node)
         })
     }
+
+    pub(super) fn list_item_node(
+        &self,
+        paragraph: &DynamicNode,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.scope(|| {
+            let node_type = self.inner.node_type("list_item").ok_or_else(|| {
+                DocumentError::InvalidSchema("schema must define the list_item node".to_owned())
+            })?;
+
+            if node_type.is_atom() || node_type.is_isolating() {
+                return Err(DocumentError::TransformFailed(
+                    "list items must be non-atomic and non-isolating".to_owned(),
+                ));
+            }
+
+            let content = Fragment::from(vec![paragraph.clone()]);
+            let node = node_type.create_node(Some(&content), None);
+
+            node.check().map_err(DocumentError::InvalidDocument)?;
+
+            Ok(node)
+        })
+    }
+
+    pub(super) fn list_node(
+        &self,
+        kind: ListKind,
+        content: &Fragment<Dyn>,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.create_list_node(kind, serde_json::json!({}), content, None)
+    }
+
+    pub(super) fn rebuild_list_node(
+        &self,
+        source: &DynamicNode,
+        kind: ListKind,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.scope(|| {
+            let content = source.content().ok_or_else(|| {
+                DocumentError::InvalidDocument("list content is missing".to_owned())
+            })?;
+
+            self.rebuild_list_with_content(source, kind, content)
+        })
+    }
+
+    pub(super) fn rebuild_list_with_content(
+        &self,
+        source: &DynamicNode,
+        kind: ListKind,
+        content: &Fragment<Dyn>,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.scope(|| self.create_list_node(kind, source.attrs_json(), content, source.marks()))
+    }
+    fn create_list_node(
+        &self,
+        kind: ListKind,
+        mut attrs: serde_json::Value,
+        content: &Fragment<Dyn>,
+        marks: Option<&MarkSet<Dyn>>,
+    ) -> Result<DynamicNode, DocumentError> {
+        self.scope(|| {
+            let attributes = attrs.as_object_mut().ok_or_else(|| {
+                DocumentError::InvalidDocument("list attrs must be an object".to_owned())
+            })?;
+
+            let name = match kind {
+                ListKind::Bullet => {
+                    attributes.remove("order");
+                    "bullet_list"
+                }
+                ListKind::Ordered { order } => {
+                    attributes.insert("order".to_owned(), serde_json::json!(order));
+                    "ordered_list"
+                }
+            };
+
+            let node_type = self.inner.node_type(name).ok_or_else(|| {
+                DocumentError::InvalidSchema(format!("schema must define the {name} node"))
+            })?;
+
+            if node_type.is_atom() || node_type.is_isolating() {
+                return Err(DocumentError::TransformFailed(
+                    "lists must be non-atomic and non-isolating".to_owned(),
+                ));
+            }
+
+            let node = node_type.create(attrs, Some(content), marks);
+
+            node.check().map_err(DocumentError::InvalidDocument)?;
+
+            if matches!(kind, ListKind::Ordered { .. }) {
+                ordered_list_order(&node)?;
+            }
+
+            Ok(node)
+        })
+    }
+}
+
+/// Reads the starting order and validates the displayed numbering range.
+///
+/// Call inside the node's schema scope.
+pub(super) fn ordered_list_order(node: &DynamicNode) -> Result<u32, DocumentError> {
+    let order = node
+        .attrs_json()
+        .get("order")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value != 0)
+        .ok_or_else(|| {
+            DocumentError::InvalidDocument(
+                "ordered list order must be an integer from 1 to 4294967295".to_owned(),
+            )
+        })?;
+
+    validate_ordered_list_numbering(order, node.child_count())?;
+
+    Ok(order)
+}
+/// Validates the displayed numbering range for an already validated order.
+pub(super) fn validate_ordered_list_numbering(
+    order: u32,
+    item_count: usize,
+) -> Result<(), DocumentError> {
+    let additional_items = item_count
+        .checked_sub(1)
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or_else(|| {
+            DocumentError::InvalidDocument(
+                "ordered list must contain a supported number of
+ items"
+                    .to_owned(),
+            )
+        })?;
+
+    order.checked_add(additional_items).ok_or_else(|| {
+        DocumentError::InvalidDocument("ordered list numbering exceeds 4294967295".to_owned())
+    })?;
+
+    Ok(())
 }
 
 fn schema_spec() -> serde_json::Value {
@@ -193,6 +339,23 @@ fn schema_spec() -> serde_json::Value {
                 "group": "block",
                 "defining": true
             },
+            "bullet_list": {
+               "content": "list_item+",
+               "group": "block"
+           },
+           "ordered_list": {
+               "content": "list_item+",
+               "group": "block",
+                   "attrs": {
+                   "order": {
+                       "default": 1
+                   }
+               }
+           },
+           "list_item": {
+               "content": "paragraph block*",
+               "defining": true
+           },
             "heading": {
                 "content": "inline*",
                 "group": "block",
@@ -236,8 +399,14 @@ fn schema_spec() -> serde_json::Value {
 }
 
 // The pinned DynamicNode JSON parser does not materialize node attr defaults.
-fn normalize_heading_defaults(value: &mut serde_json::Value) -> Result<(), DocumentError> {
-    if value.get("type").and_then(serde_json::Value::as_str) == Some("heading") {
+fn normalize_node_defaults(value: &mut serde_json::Value) -> Result<(), DocumentError> {
+    let default_attr = match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("heading") => Some(("heading", "level")),
+        Some("ordered_list") => Some(("ordered_list", "order")),
+        _ => None,
+    };
+
+    if let Some((node_name, attr_name)) = default_attr {
         let object = value
             .as_object_mut()
             .expect("a typed node must be an object");
@@ -251,10 +420,10 @@ fn normalize_heading_defaults(value: &mut serde_json::Value) -> Result<(), Docum
         }
 
         let attrs = attrs.as_object_mut().ok_or_else(|| {
-            DocumentError::InvalidDocument("heading attrs must be an object or null".to_owned())
+            DocumentError::InvalidDocument(format!("{node_name} attrs must be an object or null"))
         })?;
 
-        attrs.entry("level").or_insert(serde_json::json!(1));
+        attrs.entry(attr_name).or_insert(serde_json::json!(1));
     }
 
     if let Some(content) = value
@@ -262,7 +431,7 @@ fn normalize_heading_defaults(value: &mut serde_json::Value) -> Result<(), Docum
         .and_then(serde_json::Value::as_array_mut)
     {
         for child in content {
-            normalize_heading_defaults(child)?;
+            normalize_node_defaults(child)?;
         }
     }
 
@@ -513,6 +682,52 @@ mod tests {
                 serde_json::json!([neighbor, code]),
             ] {
                 assert_join_rejected(spec.clone(), content, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_list_shapes_still_reject_projection() {
+        let paragraph = |text| {
+            serde_json::json!({
+                "type": "paragraph",
+                "content": [{"type": "text", "text": text}]
+            })
+        };
+
+        for list_type in ["bullet_list", "ordered_list"] {
+            for item_content in [
+                vec![paragraph("A"), paragraph("B")],
+                vec![
+                    paragraph("A"),
+                    serde_json::json!({
+                        "type": "bullet_list",
+                        "content": [{
+                            "type": "list_item",
+                            "content": [paragraph("Nested")]
+                        }]
+                    }),
+                ],
+            ] {
+                let document = crate::document::Document::from_json(
+                    &serde_json::json!({
+                        "type": "doc",
+                        "content": [{
+                            "type": list_type,
+                            "content": [{
+                                "type": "list_item",
+                                "content": item_content
+                            }]
+                        }]
+                    })
+                    .to_string(),
+                )
+                .expect("schema permits the model");
+
+                assert!(
+                    document.paragraph_views().is_err(),
+                    "unsupported item shapes must not be flattened",
+                );
             }
         }
     }

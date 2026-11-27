@@ -1,6 +1,14 @@
+use std::sync::Arc;
+
+use prosemirror::{
+    model::{Fragment, Node, Slice},
+    transform::{ReplaceStep, Span, Step},
+};
+
 use super::Transaction;
 use crate::document::{
-    DocumentError, Position, TextBlockKind, TextSelection, text_block::TextBlockSource,
+    DocumentError, Mark, Position, TextBlockKind, TextSelection, list::ListItemSource,
+    text_block::TextBlockSource,
 };
 
 enum EnterRuleResult {
@@ -29,6 +37,12 @@ impl Transaction {
         position: Position,
     ) -> Result<Position, DocumentError> {
         self.validate_position(position)?;
+
+        if let EnterRuleResult::Handled(cursor) = self.enter_list_rule(position)? {
+            return Ok(cursor);
+        }
+
+        // Leave an empty final paragraph in a quote.
 
         // Rule 1: leave an empty final paragraph in a quote.
         if let EnterRuleResult::Handled(cursor) = self.enter_quote_exit_rule(position)? {
@@ -143,6 +157,73 @@ impl Transaction {
         }
 
         Ok(cursor)
+    }
+
+    fn enter_list_rule(&mut self, position: Position) -> Result<EnterRuleResult, DocumentError> {
+        let schema = Arc::clone(&self.schema);
+
+        schema.scope(|| {
+            let offset = position.utf16_offset();
+            let source = TextBlockSource::resolve(&self.transform.doc, offset)?;
+
+            if source.depth != 3 {
+                return Ok(EnterRuleResult::NotApplicable);
+            }
+
+            let item = ListItemSource::resolve(&self.transform.doc, offset)?;
+
+            let empty = item.content_start() == item.content_end();
+
+            let cursor = if empty {
+                self.remove_list(TextSelection::cursor(position))?.head()
+            } else {
+                self.split_list_item(position)?
+            };
+
+            Ok(EnterRuleResult::Handled(cursor))
+        })
+    }
+
+    /// Inserts a hard break without splitting the containing text block.
+    ///
+    /// Code blocks use their existing literal-LF representation.
+    pub(crate) fn insert_hard_break(
+        &mut self,
+        position: Position,
+        marks: &[Mark],
+    ) -> Result<Position, DocumentError> {
+        let schema = Arc::clone(&self.schema);
+
+        schema.scope(|| {
+            let offset = self.validate_position(position)?;
+
+            let cursor = offset
+                .checked_add(1)
+                .map(Position::from_utf16_offset)
+                .ok_or_else(|| {
+                    DocumentError::TransformFailed("hard break position overflow".to_owned())
+                })?;
+
+            if self.is_code_block_at(position)? {
+                self.insert_text_with_marks(position, "\n", &[])?;
+                return Ok(cursor);
+            }
+
+            let node = schema.hard_break_node()?.mark(schema.mark_set(marks)?);
+
+            node.check().map_err(DocumentError::InvalidDocument)?;
+
+            self.apply_steps(&[Step::Replace(ReplaceStep {
+                span: Span {
+                    from: offset,
+                    to: offset,
+                },
+                slice: Slice::new(Fragment::from(vec![node]), 0, 0),
+                structure: false,
+            })])?;
+
+            Ok(cursor)
+        })
     }
 }
 #[cfg(test)]

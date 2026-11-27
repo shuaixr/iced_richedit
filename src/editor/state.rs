@@ -1,4 +1,5 @@
 mod deletion;
+mod list;
 
 use crate::{
     document::{Document, Mark, Position, TextBlockKind, TextSelection, TransactionResult},
@@ -111,7 +112,7 @@ impl EditorState {
         let mut transaction = self.document.transaction();
 
         transaction
-            .delete_range(from, to)
+            .delete_text_range(from, to)
             .map_err(EditorError::Document)?;
 
         let result = transaction.finish();
@@ -131,6 +132,7 @@ impl EditorState {
         self.document
             .ensure_text_edit_allowed(self.selection)
             .map_err(EditorError::Document)?;
+        self.ensure_single_line_list_input(text)?;
         let from = self.selection.from();
         let to = self.selection.to();
         let is_cursor_input = self.selection.is_empty();
@@ -152,7 +154,7 @@ impl EditorState {
 
         if !is_cursor_input {
             transaction
-                .delete_range(from, to)
+                .delete_text_range(from, to)
                 .map_err(EditorError::Document)?;
         }
 
@@ -320,7 +322,7 @@ impl EditorState {
 
         if !self.selection.is_empty() {
             transaction
-                .delete_range(from, to)
+                .delete_text_range(from, to)
                 .map_err(EditorError::Document)?;
         }
 
@@ -329,6 +331,55 @@ impl EditorState {
             .map_err(EditorError::Document)?;
 
         self.dispatch_cursor_edit(transaction.finish(), cursor, None, None)
+    }
+
+    /// Inserts a hard break within the current text block.
+    ///
+    /// Code blocks insert a literal LF. Cross-item and cross-container
+    /// replacement remains protected by the normal range validation.
+    pub fn insert_hard_break(&mut self) -> Result<(), EditorError> {
+        self.document
+            .ensure_text_edit_allowed(self.selection)
+            .map_err(EditorError::Document)?;
+
+        let from = self.selection.from();
+
+        let marks = match &self.stored_marks {
+            Some(marks) => marks.clone(),
+            None => self
+                .document
+                .marks_at(from)
+                .map_err(EditorError::Document)?,
+        };
+
+        let marks = self
+            .document
+            .normalize_marks(&marks)
+            .map_err(EditorError::Document)?;
+
+        let mut transaction = self.document.transaction();
+
+        if !self.selection.is_empty() {
+            transaction
+                .delete_text_range(from, self.selection.to())
+                .map_err(EditorError::Document)?;
+        }
+
+        let in_code = transaction
+            .is_code_block_at(from)
+            .map_err(EditorError::Document)?;
+
+        let cursor = transaction
+            .insert_hard_break(from, &marks)
+            .map_err(EditorError::Document)?;
+
+        let stored_marks = if in_code {
+            None
+        } else {
+            self.stored_marks.clone()
+        };
+
+        self.dispatch_cursor_edit(transaction.finish(), cursor, stored_marks, None)
     }
 
     pub fn undo(&mut self) -> Result<(), EditorError> {
@@ -513,6 +564,7 @@ impl EditorState {
             EditorAction::CommitComposition(text) => self.commit_composition(&text),
             EditorAction::SetSelection(selection) => self.set_selection(selection),
             EditorAction::SplitParagraph => self.split_paragraph(),
+            EditorAction::InsertHardBreak => self.insert_hard_break(),
             EditorAction::DeleteBackward => self.delete_backward(),
             EditorAction::DeleteForward => self.delete_forward(),
             EditorAction::DeleteWordBackward => self.delete_word_backward(),
@@ -678,11 +730,10 @@ impl EditorState {
             self.invalidate_composition_context();
             return Ok(());
         }
-        if !self.selection.is_empty() {
-            self.document
-                .ensure_composition_allowed(self.selection)
-                .map_err(EditorError::Document)?;
-        }
+        self.document
+            .ensure_composition_text_allowed(self.selection, text)
+            .map_err(EditorError::Document)?;
+
         self.paste_text(text)
     }
 

@@ -3,6 +3,8 @@ use prosemirror::{
     model::{Node, NodeType, ResolvedPos},
 };
 
+use crate::document::list::ListItemSource;
+
 use super::DocumentError;
 
 /// Built-in text block semantics currently supported by the projection.
@@ -189,6 +191,24 @@ pub(super) fn editing_context_at(
     offset: usize,
 ) -> Result<EditingContext, DocumentError> {
     TextBlockSource::resolve(root, offset)?.editing_context()
+}
+
+/// Returns the kind supported for inline editing and text navigation.
+///
+/// This deliberately does not extend editing_context_at: generic block
+/// conversion, paragraph joins, and composition have separate boundaries.
+pub(super) fn inline_kind_at(
+    root: &DynamicNode,
+    offset: usize,
+) -> Result<TextBlockKind, DocumentError> {
+    let source = TextBlockSource::resolve(root, offset)?;
+
+    if source.depth == 3 {
+        ListItemSource::resolve(root, offset)?;
+        return Ok(TextBlockKind::Paragraph);
+    }
+
+    Ok(source.editing_context()?.kind)
 }
 
 pub(super) fn ensure_editable_range(

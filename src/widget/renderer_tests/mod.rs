@@ -5,5 +5,7 @@ mod code_join;
 mod container_cache;
 mod cross_block_ime;
 mod heading;
+mod ime_routing;
+mod list;
 mod support;
 mod trailing_lines;

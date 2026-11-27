@@ -63,9 +63,15 @@ fn append_clipped_runs(
 struct CompositionMap {
     points: Vec<(usize, Position)>,
     preedit: Range<usize>,
+    /// This item's byte range in the complete raw IME preedit.
+    source_preedit: Range<usize>,
+    preedit_len: usize,
+    /// The following item separator in raw IME byte coordinates.
+    separator: Option<Range<usize>>,
     replacement_start: Position,
     head: Position,
-    cursor_byte: usize,
+    /// Only the projected item containing the active IME cursor owns it.
+    cursor_byte: Option<usize>,
 }
 
 /// A read-only text projection of one document paragraph.
@@ -211,7 +217,7 @@ impl ParagraphView {
     pub(crate) fn text_position(&self, position: Position) -> Option<TextPosition> {
         let byte = if let Some(composition) = &self.composition {
             if position == composition.head {
-                composition.cursor_byte
+                composition.cursor_byte?
             } else {
                 composition
                     .points
@@ -258,7 +264,11 @@ impl ParagraphView {
                 .points
                 .iter()
                 .find(|(display_byte, _)| *display_byte >= snapped)
-                .map(|(_, original)| *original);
+                .map(|(_, original)| *original)
+                .or_else(|| {
+                    (composition.preedit.start <= byte && byte <= composition.preedit.end)
+                        .then_some(composition.replacement_start)
+                });
         }
 
         let snapped = self.snap_byte_forward(byte)?;
@@ -416,11 +426,109 @@ impl ParagraphView {
             composition: Some(CompositionMap {
                 points,
                 preedit: preedit_range,
+                source_preedit: 0..preedit.len(),
+                preedit_len: preedit.len(),
+                separator: None,
                 replacement_start: selection.from(),
                 head: selection.head(),
-                cursor_byte: prefix.len() + cursor_byte,
+                cursor_byte: Some(prefix.len() + cursor_byte),
             }),
         })
+    }
+
+    pub(super) fn compose_list(
+        first: &Self,
+        last: &Self,
+        selection: TextSelection,
+        preedit: &str,
+        cursor_byte: Option<usize>,
+        preedit_marks: &[Mark],
+    ) -> Result<Vec<Self>, DocumentError> {
+        let composed = Self::compose(first, last, selection, preedit, cursor_byte, preedit_marks)?;
+
+        let items = list_preedit_items(preedit);
+
+        if items.len() == 1 {
+            return Ok(vec![composed]);
+        }
+
+        let composition = composed.composition.as_ref().ok_or_else(|| {
+            DocumentError::InvalidDocument("list composition mapping is missing".to_owned())
+        })?;
+
+        let cursor_byte = cursor_byte.unwrap_or(0);
+        let mut views = Vec::with_capacity(items.len());
+
+        for (index, item) in items.iter().enumerate() {
+            let start = if index == 0 {
+                0
+            } else {
+                composition.preedit.start + item.text.start
+            };
+
+            let end = if index + 1 == items.len() {
+                composed.text.len()
+            } else {
+                composition.preedit.start + item.text.end
+            };
+
+            let text = composed.text[start..end].to_owned();
+
+            let preedit_start = composition.preedit.start + item.text.start - start;
+
+            let preedit_end = composition.preedit.start + item.text.end - start;
+
+            let local_cursor = if item.text.start <= cursor_byte && cursor_byte <= item.text.end {
+                Some(preedit_start + cursor_byte - item.text.start)
+            } else if index > 0
+                && items[index - 1].text.end < cursor_byte
+                && cursor_byte < item.text.start
+            {
+                // A cursor between CR and LF belongs downstream,
+                // matching normalization of the consumed prefix.
+                Some(preedit_start)
+            } else {
+                None
+            };
+
+            let points = composition
+                .points
+                .iter()
+                .filter(|(byte, _)| start <= *byte && *byte <= end)
+                .map(|(byte, original)| (*byte - start, *original))
+                .collect();
+
+            let mut runs = Vec::new();
+
+            append_clipped_runs(&mut runs, &composed.runs, start..end, 0);
+
+            let lines = logical_lines(&text);
+
+            views.push(Self {
+                kind: composed.kind,
+                container: composed.container.clone(),
+                start: if index == 0 {
+                    composed.start
+                } else {
+                    selection.from()
+                },
+                text,
+                runs,
+                lines,
+                composition: Some(CompositionMap {
+                    points,
+                    preedit: preedit_start..preedit_end,
+                    source_preedit: item.text.clone(),
+                    preedit_len: preedit.len(),
+                    separator: item.separator.clone(),
+                    replacement_start: selection.from(),
+                    head: selection.head(),
+                    cursor_byte: local_cursor,
+                }),
+            });
+        }
+
+        Ok(views)
     }
 
     fn display_text_position(&self, byte: usize) -> Option<TextPosition> {
@@ -444,36 +552,116 @@ impl ParagraphView {
         None
     }
 
-    /// Returns the temporary composition range in displayed text coordinates.
+    /// Returns the temporary composition range in displayed coordinates.
     pub(crate) fn composition_text_range(&self) -> Option<(TextPosition, TextPosition)> {
         let composition = self.composition.as_ref()?;
-        let length = composition.preedit.len();
 
-        self.composition_selection_range(&(0..length))
+        if composition.preedit.is_empty() {
+            return None;
+        }
+
+        Some((
+            self.display_text_position(composition.preedit.start)?,
+            self.display_text_position(composition.preedit.end)?,
+        ))
     }
 
-    /// Maps a preedit-local UTF-8 range into displayed text coordinates.
+    /// Clips a full raw-preedit UTF-8 range to this projected item.
     pub(crate) fn composition_selection_range(
         &self,
         selection: &Range<usize>,
     ) -> Option<(TextPosition, TextPosition)> {
         let composition = self.composition.as_ref()?;
 
-        if selection.start >= selection.end || selection.end > composition.preedit.len() {
+        if selection.start >= selection.end || selection.end > composition.preedit_len {
             return None;
         }
 
-        let from = composition.preedit.start.checked_add(selection.start)?;
+        let from = selection.start.max(composition.source_preedit.start);
 
-        let to = composition.preedit.start.checked_add(selection.end)?;
+        let to = selection.end.min(composition.source_preedit.end);
+
+        if from >= to {
+            return None;
+        }
+
+        let from = composition.preedit.start + from - composition.source_preedit.start;
+
+        let to = composition.preedit.start + to - composition.source_preedit.start;
 
         Some((
             self.display_text_position(from)?,
             self.display_text_position(to)?,
         ))
     }
+
+    /// Returns the displayed end of a preedit item separator.
+    pub(crate) fn composition_break_position(&self) -> Option<TextPosition> {
+        let composition = self.composition.as_ref()?;
+
+        composition.separator.as_ref()?;
+
+        self.display_text_position(composition.preedit.end)
+    }
+
+    /// Reports whether a raw-preedit selection touches this separator.
+    pub(crate) fn composition_break_selected(&self, selection: &Range<usize>) -> bool {
+        let Some(composition) = &self.composition else {
+            return false;
+        };
+
+        let Some(separator) = &composition.separator else {
+            return false;
+        };
+
+        selection.start < selection.end
+            && selection.end <= composition.preedit_len
+            && selection.start < separator.end
+            && separator.start < selection.end
+    }
+}
+pub(super) struct ListPreeditItem {
+    pub(super) text: Range<usize>,
+    pub(super) separator: Option<Range<usize>>,
 }
 
+/// Splits raw IME text without losing its original UTF-8 byte coordinates.
+///
+/// CRLF is one separator. A remaining CR or LF is another separator.
+/// Leading, consecutive, and trailing separators retain empty items.
+pub(super) fn list_preedit_items(text: &str) -> Vec<ListPreeditItem> {
+    let bytes = text.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut cursor = 0;
+
+    while cursor < bytes.len() {
+        if matches!(bytes[cursor], b'\r' | b'\n') {
+            let end = if bytes[cursor] == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+                cursor + 2
+            } else {
+                cursor + 1
+            };
+
+            items.push(ListPreeditItem {
+                text: start..cursor,
+                separator: Some(cursor..end),
+            });
+
+            start = end;
+            cursor = end;
+        } else {
+            cursor += 1;
+        }
+    }
+
+    items.push(ListPreeditItem {
+        text: start..text.len(),
+        separator: None,
+    });
+
+    items
+}
 fn text_boundaries(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     std::iter::once((0, 0)).chain(
         text.graphemes(true)

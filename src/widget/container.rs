@@ -2,8 +2,7 @@ use iced::{Point, Rectangle};
 
 use crate::document::ContainerKind;
 
-/// Layout inputs for currently supported containers.
-///
+/// Layout inputs for quote text and decoration.///
 /// This is Widget-derived styling, not document metadata or cached geometry.
 /// Text and decoration consumers use the same horizontal coordinate rules.
 #[derive(Debug, Clone, Copy)]
@@ -14,13 +13,14 @@ pub(super) struct ContainerLayout {
 }
 
 impl ContainerLayout {
-    pub(super) fn for_kind(kind: ContainerKind) -> Self {
+    pub(super) fn for_kind(kind: ContainerKind) -> Option<Self> {
         match kind {
-            ContainerKind::Blockquote => Self {
+            ContainerKind::Blockquote => Some(Self {
                 text_indent: super::BLOCKQUOTE_INDENT,
                 rule_offset: super::BLOCKQUOTE_LINE_OFFSET,
                 rule_width: super::BLOCKQUOTE_LINE_WIDTH,
-            },
+            }),
+            ContainerKind::ListItem => None,
         }
     }
 
@@ -47,12 +47,13 @@ impl ContainerLayout {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
     fn quote_layout_resolves_text_width_and_origin_consistently() {
-        let layout = ContainerLayout::for_kind(ContainerKind::Blockquote);
-
+        let layout =
+            ContainerLayout::for_kind(ContainerKind::Blockquote).expect("blockquote layout");
         assert_eq!(layout.text_width(100.0), 80.0);
         assert_eq!(layout.text_width(20.0), 0.0);
         assert_eq!(layout.text_width(5.0), 0.0);
@@ -62,8 +63,8 @@ mod tests {
 
     #[test]
     fn quote_rule_uses_the_same_horizontal_coordinate_system_as_text() {
-        let layout = ContainerLayout::for_kind(ContainerKind::Blockquote);
-
+        let layout =
+            ContainerLayout::for_kind(ContainerKind::Blockquote).expect("blockquote layout");
         let text_origin = Point::new(layout.text_origin_x(12.0), 40.0);
 
         assert_eq!(
@@ -75,5 +76,10 @@ mod tests {
                 height: 72.0,
             },
         );
+    }
+
+    #[test]
+    fn quote_container_layout_does_not_apply_to_list_items() {
+        assert!(ContainerLayout::for_kind(ContainerKind::ListItem).is_none());
     }
 }

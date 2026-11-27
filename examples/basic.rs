@@ -1,6 +1,6 @@
 use iced::{
     Element, Length, Widget as _,
-    widget::{button, column, container, row, text},
+    widget::{button, column, container, row, text, text_input},
 };
 use iced_richedit::{
     document::{Document, Mark},
@@ -23,6 +23,7 @@ use std::{
 struct Basic {
     editor: EditorState,
     error: Option<String>,
+    list_order: String,
 
     #[cfg(feature = "perf-diagnostics")]
     diagnostics: Diagnostics,
@@ -54,6 +55,11 @@ enum Message {
     RemoveLink,
     SetBlockquote,
     RemoveBlockquote,
+    SetBulletList,
+    SetOrderedList,
+    RemoveList,
+    ListOrderChanged(String),
+    ApplyListOrder,
 
     #[cfg(feature = "perf-diagnostics")]
     Performance(PerformanceMessage),
@@ -61,10 +67,12 @@ enum Message {
 #[cfg(feature = "perf-diagnostics")]
 fn performance_operation(message: &Message) -> Option<Operation> {
     Some(match message {
-        Message::Performance(_) => return None,
+        Message::Performance(_) | Message::ListOrderChanged(_) => return None,
 
         Message::Edit(action) => match action {
-            EditorAction::InsertText(_) | EditorAction::SplitParagraph => Operation::EditInput,
+            EditorAction::InsertText(_)
+            | EditorAction::SplitParagraph
+            | EditorAction::InsertHardBreak => Operation::EditInput,
 
             EditorAction::PasteText(_) => Operation::EditPaste,
 
@@ -104,7 +112,11 @@ fn performance_operation(message: &Message) -> Option<Operation> {
         | Message::SetParagraph
         | Message::SetCodeBlock
         | Message::SetBlockquote
-        | Message::RemoveBlockquote => Operation::EditFormat,
+        | Message::RemoveBlockquote
+        | Message::SetBulletList
+        | Message::SetOrderedList
+        | Message::RemoveList
+        | Message::ApplyListOrder => Operation::EditFormat,
     })
 }
 
@@ -372,6 +384,7 @@ impl Basic {
         Self {
             editor,
             error: None,
+            list_order: String::from("1"),
 
             #[cfg(feature = "perf-diagnostics")]
             diagnostics: Diagnostics::default(),
@@ -405,6 +418,26 @@ impl Basic {
             Message::RemoveLink => self.editor.remove_link(),
             Message::SetBlockquote => self.editor.set_blockquote(),
             Message::RemoveBlockquote => self.editor.remove_blockquote(),
+            Message::SetBulletList => self.editor.set_bullet_list(),
+            Message::SetOrderedList => self.editor.set_ordered_list(),
+            Message::RemoveList => self.editor.remove_list(),
+            Message::ListOrderChanged(value) => {
+                self.list_order = value;
+                self.error = None;
+                return;
+            }
+            Message::ApplyListOrder => {
+                let order = match self.list_order.trim().parse::<u32>() {
+                    Ok(order) => order,
+                    Err(_) => {
+                        self.error =
+                            Some("List start must be an integer from 1 to 4294967295.".to_owned());
+                        return;
+                    }
+                };
+
+                self.editor.set_list_order(order)
+            }
 
             #[cfg(feature = "perf-diagnostics")]
             Message::Performance(action) => {
@@ -433,6 +466,7 @@ impl Basic {
             button("Insert")
                 .on_press(Message::Edit(EditorAction::InsertText("Hello ".to_owned()),)),
             button("Enter").on_press(Message::Edit(EditorAction::SplitParagraph)),
+            button("Delete").on_press(Message::Edit(EditorAction::DeleteForward)),
             button("Backspace").on_press(Message::Edit(EditorAction::DeleteBackward)),
             button("Left").on_press(Message::Edit(EditorAction::MoveLeft)),
             button("Right").on_press(Message::Edit(EditorAction::MoveRight)),
@@ -466,7 +500,17 @@ impl Basic {
             button("Remove quote").on_press(Message::RemoveBlockquote),
         ]
         .spacing(8);
-
+        let lists = row![
+            button("Bullet list").on_press(Message::SetBulletList),
+            button("Ordered list").on_press(Message::SetOrderedList),
+            button("Remove list").on_press(Message::RemoveList),
+            text_input("Start number", &self.list_order)
+                .on_input(Message::ListOrderChanged)
+                .on_submit(Message::ApplyListOrder)
+                .width(Length::Fixed(130.0)),
+            button("Apply start").on_press(Message::ApplyListOrder),
+        ]
+        .spacing(8);
         #[cfg(feature = "perf-diagnostics")]
         let performance_controls = {
             let recording = self.diagnostics.is_recording();
@@ -498,6 +542,7 @@ impl Basic {
             controls,
             formatting,
             blocks,
+            lists,
         ]
         .spacing(12);
 

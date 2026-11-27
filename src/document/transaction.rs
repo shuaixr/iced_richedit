@@ -3,9 +3,10 @@ mod container;
 mod content;
 mod convert;
 mod editing;
+mod list;
 mod split_join;
 
-use crate::document::text_block::{TextBlockSource, editing_context_at};
+use crate::document::text_block::{TextBlockSource, inline_kind_at};
 use crate::document::{Document, DocumentError, Mark, Position, schema::DocumentSchema};
 use crate::document::{TextBlockKind, TextSelection};
 use prosemirror::transform::Step;
@@ -44,12 +45,11 @@ impl Transaction {
     }
 
     pub(crate) fn is_code_block_at(&self, position: Position) -> Result<bool, DocumentError> {
-        let offset = position.utf16_offset();
-
         self.schema.scope(|| {
-            let context = editing_context_at(&self.transform.doc, offset)?;
-
-            Ok(context.kind == TextBlockKind::CodeBlock)
+            Ok(
+                inline_kind_at(&self.transform.doc, position.utf16_offset())?
+                    == TextBlockKind::CodeBlock,
+            )
         })
     }
 
@@ -315,7 +315,7 @@ impl Transaction {
         // CRLF is one separator; a remaining CR is another separator.
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
 
-        self.delete_range(from, to)?;
+        self.delete_text_range(from, to)?;
 
         if self.is_code_block_at(from)? {
             self.insert_text_with_marks(from, &normalized, &[])?;
@@ -325,11 +325,23 @@ impl Transaction {
             ));
         }
 
+        let in_list = self.schema.scope(|| {
+            let source = TextBlockSource::resolve(&self.transform.doc, from.utf16_offset())?;
+
+            Ok::<_, DocumentError>(source.depth == 3)
+        })?;
+
         let mut cursor = from;
 
         for (index, part) in normalized.split('\n').enumerate() {
             if index > 0 {
-                cursor = self.split_paragraph(cursor)?;
+                cursor = if in_list {
+                    // Empty lines create empty items; they must not
+                    // invoke Enter's empty-item lifting rule.
+                    self.split_list_item_at_text_boundary(cursor)?
+                } else {
+                    self.split_paragraph(cursor)?
+                };
             }
 
             self.insert_text_with_marks(cursor, part, marks)?;

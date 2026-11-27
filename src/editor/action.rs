@@ -12,6 +12,7 @@ pub enum EditorAction {
     SetSelection(TextSelection),
     CommitComposition(String),
     SplitParagraph,
+    InsertHardBreak,
     DeleteBackward,
     DeleteForward,
     DeleteSelection,
