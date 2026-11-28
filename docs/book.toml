@@ -1,0 +1,15 @@
+[book]
+title = "iced_richedit"
+description = "Usage, editing behavior, and support scope for iced_richedit."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../target/book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.playground]
+runnable = false

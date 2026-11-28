@@ -1,13 +1,16 @@
 # iced_richedit
 
-A rich text editor widget for [iced](https://iced.rs/), built on a ProseMirror-based document model.
+A rich text editor widget for [iced](https://iced.rs/). 
 
 > **Actively under development. Not ready for production use.**
 
+## Documentation
+
+[Read the documentation](https://shuaixr.github.io/iced_richedit/)
 
 ## Dependencies
 
-This project currently depends on iced `0.15.0-dev` and will not have a stable release until iced 0.15 is officially released.
+This project uses iced `0.15.0-dev`. There will be no stable release before iced 0.15 is released.
 
 ## Try the example
 
@@ -19,7 +22,7 @@ cargo run --example basic --features example-basic
 
 ```shell
 cargo check
-cargo test
+cargo test --features renderer-tests --lib --tests
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
