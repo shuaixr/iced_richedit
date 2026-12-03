@@ -111,14 +111,11 @@ impl EditorState {
 
         let mut transaction = self.document.transaction();
 
-        transaction
+        let cursor = transaction
             .delete_text_range(from, to)
             .map_err(EditorError::Document)?;
 
-        let result = transaction.finish();
-        let selection = TextSelection::cursor(from);
-
-        self.dispatch_cursor_edit(result, selection.head(), None, None)
+        self.dispatch_cursor_edit(transaction.finish(), cursor, None, None)
     }
 
     pub fn insert_text(&mut self, text: &str) -> Result<(), EditorError> {
@@ -152,12 +149,13 @@ impl EditorState {
 
         let mut transaction = self.document.transaction();
 
-        if !is_cursor_input {
+        let from = if is_cursor_input {
+            from
+        } else {
             transaction
                 .delete_text_range(from, to)
-                .map_err(EditorError::Document)?;
-        }
-
+                .map_err(EditorError::Document)?
+        };
         let in_code = transaction
             .is_code_block_at(from)
             .map_err(EditorError::Document)?;
@@ -320,11 +318,13 @@ impl EditorState {
 
         let mut transaction = self.document.transaction();
 
-        if !self.selection.is_empty() {
+        let from = if self.selection.is_empty() {
+            from
+        } else {
             transaction
                 .delete_text_range(from, to)
-                .map_err(EditorError::Document)?;
-        }
+                .map_err(EditorError::Document)?
+        };
 
         let cursor = transaction
             .split_text_block_for_enter(from)
@@ -359,12 +359,13 @@ impl EditorState {
 
         let mut transaction = self.document.transaction();
 
-        if !self.selection.is_empty() {
+        let from = if self.selection.is_empty() {
+            from
+        } else {
             transaction
                 .delete_text_range(from, self.selection.to())
-                .map_err(EditorError::Document)?;
-        }
-
+                .map_err(EditorError::Document)?
+        };
         let in_code = transaction
             .is_code_block_at(from)
             .map_err(EditorError::Document)?;
@@ -731,7 +732,7 @@ impl EditorState {
             return Ok(());
         }
         self.document
-            .ensure_composition_text_allowed(self.selection, text)
+            .ensure_composition_allowed(self.selection)
             .map_err(EditorError::Document)?;
 
         self.paste_text(text)

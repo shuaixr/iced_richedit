@@ -312,7 +312,7 @@ fn quoted_join_keeps_left_type_and_first_heading_backspace_unwraps() {
 }
 
 #[test]
-fn quoted_composition_commits_single_heading_and_rejects_mixed_kinds() {
+fn quoted_composition_accepts_single_heading_and_mixed_blocks() {
     let mut editor = editor_with(vec![quote(vec![heading(2, "AB"), paragraph("CD")])]);
 
     let selection = TextSelection::new(position(7), position(3));
@@ -323,12 +323,24 @@ fn quoted_composition_commits_single_heading_and_rejects_mixed_kinds() {
     let original = document_json(&editor);
     let context = editor.composition_context();
 
-    assert!(editor.commit_composition("X").is_err());
+    editor
+        .commit_composition_in_context(&context, "X")
+        .expect("commit across quoted text blocks");
+
+    assert_eq!(
+        document_json(&editor),
+        json!({
+            "type": "doc",
+            "content": [quote(vec![heading(2, "AXD")])],
+        }),
+    );
+    assert_eq!(editor.selection(), TextSelection::cursor(position(4)));
+    assert!(!editor.is_composition_context_current(&context));
+
+    editor.undo().expect("restore both quoted blocks");
     assert_eq!(document_json(&editor), original);
     assert_eq!(editor.selection(), selection);
     assert!(!editor.can_undo());
-    assert!(editor.is_composition_context_current(&context));
-
     let selection = TextSelection::new(position(4), position(2));
     editor
         .set_selection(selection)
@@ -350,7 +362,7 @@ fn quoted_composition_commits_single_heading_and_rejects_mixed_kinds() {
     assert_round_trip(&mut editor, original, selection);
 }
 #[test]
-fn mixed_quoted_blocks_allow_mark_toggling_but_reject_composition() {
+fn mixed_quoted_blocks_preserve_direction_and_history_when_toggling_marks() {
     for reverse in [false, true] {
         for partially_marked in [false, true] {
             let mut children = vec![paragraph("A"), heading(2, "B")];
@@ -418,36 +430,68 @@ fn mixed_quoted_blocks_allow_mark_toggling_but_reject_composition() {
             assert_eq!(editor.selection(), selection);
 
             assert_round_trip(&mut editor, fully_marked.clone(), selection);
-
-            // Leave a redo entry pending so a rejected composition must
-            // preserve more than just the current document.
-            editor.undo().expect("restore marked text and create redo");
-
-            assert_eq!(document_json(&editor), fully_marked);
-            assert_eq!(editor.selection(), selection);
-            assert!(editor.can_redo());
-
-            let before = document_json(&editor);
-            let stored_marks = editor.stored_marks().map(|marks| marks.to_vec());
-            let context = editor.composition_context();
-            let can_undo = editor.can_undo();
-            let can_redo = editor.can_redo();
-
-            assert!(editor.commit_composition("中").is_err());
-
-            assert_eq!(document_json(&editor), before);
-            assert_eq!(editor.selection(), selection);
-            assert_eq!(editor.stored_marks(), stored_marks.as_deref());
-            assert_eq!(editor.can_undo(), can_undo);
-            assert_eq!(editor.can_redo(), can_redo);
-            assert!(editor.is_composition_context_current(&context));
-
-            editor
-                .redo()
-                .expect("rejected composition preserves usable redo");
-
             assert_eq!(document_json(&editor), unmarked);
             assert_eq!(editor.selection(), selection);
+
+            assert_round_trip(&mut editor, fully_marked, selection);
+        }
+    }
+}
+#[test]
+fn cross_container_deletion_preserves_heading_level_marks_and_list_order() {
+    let ordered = |order: u32, paragraphs: Vec<Value>| {
+        json!({
+            "type": "ordered_list",
+            "attrs": {"order": order},
+            "content": paragraphs
+                .into_iter()
+                .map(|paragraph| json!({
+                    "type": "list_item",
+                    "content": [paragraph],
+                }))
+                .collect::<Vec<_>>(),
+        })
+    };
+
+    for level in [1, 3, 6] {
+        for reverse in [false, true] {
+            let mut editor = editor_with(vec![
+                quote(vec![heading(level, "abcd")]),
+                ordered(20, vec![paragraph("efgh"), paragraph("keep")]),
+                heading(2, "outside"),
+            ]);
+
+            let selection = if reverse {
+                TextSelection::new(position(13), position(4))
+            } else {
+                TextSelection::new(position(4), position(13))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("select heading-to-list range");
+
+            let original = document_json(&editor);
+
+            editor
+                .delete_selection()
+                .expect("delete heading-to-list range");
+
+            assert_eq!(
+                document_json(&editor),
+                json!({
+                    "type": "doc",
+                    "content": [
+                        quote(vec![heading(level, "abgh")]),
+                        ordered(21, vec![paragraph("keep")]),
+                        heading(2, "outside"),
+                    ],
+                }),
+            );
+
+            assert_eq!(editor.selection(), TextSelection::cursor(position(4)),);
+
+            assert_round_trip(&mut editor, original, selection);
         }
     }
 }

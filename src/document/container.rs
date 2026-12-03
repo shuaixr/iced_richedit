@@ -222,24 +222,67 @@ mod tests {
 
         assert_eq!(document.to_json().expect("serialize source"), original,);
     }
-
     #[test]
-    fn composition_still_rejects_distinct_adjacent_containers() {
-        let document = document();
-        let original = document.to_json().expect("serialize original");
+    fn composition_across_quotes_keeps_the_unselected_right_tail_separate() {
+        let document = Document::from_json(
+            &serde_json::json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "blockquote",
+                        "content": [{
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "abcd"}]
+                        }]
+                    },
+                    {
+                        "type": "blockquote",
+                        "content": [
+                            {
+                                "type": "paragraph",
+                                "content": [{"type": "text", "text": "efgh"}]
+                            },
+                            {
+                                "type": "paragraph",
+                                "content": [{"type": "text", "text": "keep"}]
+                            }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("valid quotes");
 
-        let result = document.composition_paragraph_views(
-            TextSelection::new(position(5), position(14)),
-            "中",
-            Some(3),
-            None,
-        );
+        let original = document.to_json().expect("serialize");
+        let ordinary = document.paragraph_views().expect("source views");
 
-        assert!(result.is_err());
+        for reverse in [false, true] {
+            let selection = if reverse {
+                TextSelection::new(position(12), position(4))
+            } else {
+                TextSelection::new(position(4), position(12))
+            };
 
-        assert_eq!(document.to_json().expect("serialize source"), original,);
+            let preview = document
+                .composition_paragraph_views(selection, "中", Some(3), None)
+                .expect("preview across quotes");
+
+            assert_eq!(preview.len(), 2);
+            assert_eq!(preview[0].text(), "ab中gh");
+            assert_eq!(preview[1].text(), "keep");
+
+            let left = preview[0].container().expect("left quote");
+            let right = preview[1].container().expect("right quote");
+
+            assert_eq!(left.kind(), ContainerKind::Blockquote);
+            assert_eq!(right.kind(), ContainerKind::Blockquote);
+            assert!(left.range().end <= right.range().start);
+
+            assert_eq!(preview[1].start(), ordinary[2].start());
+            assert_eq!(document.to_json().expect("unchanged document"), original);
+        }
     }
-
     fn list_document() -> Document {
         Document::from_json(
             &serde_json::json!({
@@ -441,12 +484,6 @@ mod tests {
                     .expect("list item");
 
                 assert_eq!(item.list().item_count(), expected_count + 1,);
-
-                assert!(
-                    document
-                        .ensure_composition_text_allowed(selection, text,)
-                        .is_ok()
-                );
             }
         }
 

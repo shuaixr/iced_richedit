@@ -7,9 +7,9 @@ use crate::document::{
     },
     schema::DocumentSchema,
     structure::{TextBlockRelation, text_block_relation},
-    text_block::{TextBlockSource, ensure_editable_range, inline_kind_at, text_blocks},
+    text_block::{TextBlockSource, ensure_supported_edit_range, inline_kind_at, text_blocks},
     transaction::Transaction,
-    view::{MarkedRange, append_text_run},
+    view::{MarkedRange, PreeditPiece, append_text_run, list_preedit_items},
 };
 use prosemirror::{
     dynamic::{DynamicNode, types::Dyn},
@@ -486,89 +486,13 @@ impl Document {
     ) -> Result<(), DocumentError> {
         self.validate_selection(selection)?;
 
-        let first = self.list_item_context(selection.from())?;
-        let last = self.list_item_context(selection.to())?;
-
-        match (first, last) {
-            (Some(_), Some(_)) => self.schema.scope(|| {
-                let from = selection.from().utf16_offset();
-                let to = selection.to().utf16_offset();
-
-                match list_item_relation(&self.node, from, to)? {
-                    ListItemRelation::SameItem => Ok(()),
-                    ListItemRelation::SiblingItems => {
-                        let first = ListItemSource::resolve(&self.node, from)?;
-
-                        // A structural replacement validates the complete
-                        // list, including unselected remaining items.
-                        for index in 0..first.list.node.child_count() {
-                            let item = first.list.node.maybe_child(index).ok_or_else(|| {
-                                DocumentError::InvalidDocument("list item is missing".to_owned())
-                            })?;
-
-                            ensure_supported_item(item)?;
-                        }
-
-                        Ok(())
-                    }
-                    ListItemRelation::DifferentLists => Err(DocumentError::TransformFailed(
-                        "text replacement across different lists is not supported".to_owned(),
-                    )),
-                }
-            }),
-            (None, None) => self.schema.scope(|| {
-                ensure_editable_range(
-                    &self.node,
-                    selection.from().utf16_offset(),
-                    selection.to().utf16_offset(),
-                )
-            }),
-
-            (Some(_), None) => self.schema.scope(|| {
-                let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
-
-                let last = TextBlockSource::resolve(&self.node, selection.to().utf16_offset())?;
-
-                let list_end = first
-                    .list
-                    .before
-                    .checked_add(first.list.node.node_size())
-                    .ok_or_else(|| {
-                        DocumentError::TransformFailed("list boundary position overflow".to_owned())
-                    })?;
-
-                if last.depth != 1
-                    || last.node.r#type().name() != "paragraph"
-                    || last.content_start().checked_sub(1) != Some(list_end)
-                {
-                    return Err(DocumentError::TransformFailed(
-                        "replacement must end in the paragraph immediately after the list"
-                            .to_owned(),
-                    ));
-                }
-
-                if last.node.is_atom() || last.node.r#type().is_isolating() {
-                    return Err(DocumentError::TransformFailed(
-                        "replacement requires a non-atomic, non-isolating paragraph".to_owned(),
-                    ));
-                }
-
-                last.node.check().map_err(DocumentError::InvalidDocument)?;
-
-                for index in 0..first.list.node.child_count() {
-                    let item = first.list.node.maybe_child(index).ok_or_else(|| {
-                        DocumentError::InvalidDocument("list item is missing".to_owned())
-                    })?;
-
-                    ensure_supported_item(item)?;
-                }
-
-                Ok(())
-            }),
-            _ => Err(DocumentError::TransformFailed(
-                "text replacement across list and non-list containers is not supported".to_owned(),
-            )),
-        }
+        self.schema.scope(|| {
+            ensure_supported_edit_range(
+                &self.node,
+                selection.from().utf16_offset(),
+                selection.to().utf16_offset(),
+            )
+        })
     }
 
     pub(crate) fn full_selection(&self) -> Result<TextSelection, DocumentError> {
@@ -718,9 +642,21 @@ impl Document {
         cursor_byte: Option<usize>,
         stored_marks: Option<&[Mark]>,
     ) -> Result<Vec<ParagraphView>, DocumentError> {
-        self.ensure_composition_text_allowed(selection, preedit)?;
+        self.ensure_composition_allowed(selection)?;
+        let cursor_byte = cursor_byte.unwrap_or(0);
 
-        let mut views = self.paragraph_views()?;
+        if cursor_byte > preedit.len() || !preedit.is_char_boundary(cursor_byte) {
+            return Err(DocumentError::InvalidDocument(
+                "composition cursor is not a valid UTF-8 boundary".to_owned(),
+            ));
+        }
+
+        // An empty preedit clears the temporary display. It must not
+        // preview deletion of a nonempty source selection.
+        if preedit.is_empty() {
+            return self.paragraph_views();
+        }
+        let views = self.paragraph_views()?;
 
         let contains = |view: &ParagraphView, position: Position| {
             let start = view.start().utf16_offset();
@@ -744,50 +680,6 @@ impl Document {
                 DocumentError::InvalidDocument("composition end paragraph is missing".to_owned())
             })?;
 
-        let list_projection = if let Some(first_item) = views[first]
-            .container()
-            .and_then(|container| container.list_item())
-        {
-            let last_item = views[last]
-                .container()
-                .and_then(|container| container.list_item())
-                .ok_or_else(|| {
-                    DocumentError::InvalidDocument(
-                        "list composition end item is missing".to_owned(),
-                    )
-                })?;
-
-            if first_item.list().range() != last_item.list().range() {
-                return Err(DocumentError::InvalidDocument(
-                    "composition must stay within one list".to_owned(),
-                ));
-            }
-
-            let removed_items = last_item.index() - first_item.index();
-
-            Some((
-                first_item.list().kind(),
-                first_item.list().range().clone(),
-                first_item.range().start..last_item.range().end,
-                first_item.list().item_count() - removed_items,
-            ))
-        } else {
-            None
-        };
-
-        if list_projection.is_none() {
-            let container = views[first].container();
-
-            if views[first..=last]
-                .iter()
-                .any(|view| view.container() != container)
-            {
-                return Err(DocumentError::InvalidDocument(
-                    "composition across blockquote boundaries is not supported yet".to_owned(),
-                ));
-            }
-        }
-
         let inherited_marks;
 
         let preedit_marks = match stored_marks {
@@ -801,73 +693,89 @@ impl Document {
 
         let preedit_marks = self.normalize_marks(preedit_marks)?;
 
-        let composed = if list_projection.is_some() {
-            ParagraphView::compose_list(
-                &views[first],
-                &views[last],
+        let mut transaction = self.transaction();
+
+        let inserted_end = transaction.replace_plain_text(
+            selection.from(),
+            selection.to(),
+            preedit,
+            &preedit_marks,
+        )?;
+
+        let candidate = transaction.into_preview_document();
+        let candidate_views = candidate.paragraph_views()?;
+
+        let untouched_tail = views.len() - last - 1;
+
+        let candidate_end = candidate_views
+            .len()
+            .checked_sub(untouched_tail)
+            .filter(|&end| first < end)
+            .ok_or_else(|| {
+                DocumentError::InvalidDocument(
+                    "composition candidate has no replacement views".to_owned(),
+                )
+            })?;
+
+        let replacement = first..candidate_end;
+
+        let (pieces, local_inserted) = candidate_preedit_pieces(
+            &candidate_views[replacement.clone()],
+            inserted_end,
+            preedit,
+            cursor_byte,
+        )?;
+
+        let inserted = first + local_inserted.start..first + local_inserted.end;
+
+        let containers = super::composition::projected_containers(
+            &views,
+            &candidate_views,
+            first..last + 1,
+            replacement.clone(),
+            inserted,
+        )?;
+
+        let mut source = views.into_iter();
+
+        // Keep original positions for unrelated rows. A row outside the
+        // replacement can nevertheless need updated list order/count/index.
+        let mut prefix = source.by_ref().take(first).collect::<Vec<_>>();
+        let selected = source.by_ref().take(last - first + 1).collect::<Vec<_>>();
+
+        let first_source = selected.first().ok_or_else(|| {
+            DocumentError::InvalidDocument("composition start view is missing".to_owned())
+        })?;
+        let last_source = selected.last().ok_or_else(|| {
+            DocumentError::InvalidDocument("composition end view is missing".to_owned())
+        })?;
+
+        let count = replacement.len();
+        let affected = candidate_views.into_iter().skip(first).take(count);
+
+        for (index, (view, piece)) in affected.zip(pieces).enumerate() {
+            prefix.push(view.with_composition_source(
+                (index == 0).then_some(first_source),
+                (index + 1 == count).then_some(last_source),
                 selection,
-                preedit,
-                cursor_byte,
-                &preedit_marks,
-            )?
-        } else {
-            vec![ParagraphView::compose(
-                &views[first],
-                &views[last],
-                selection,
-                preedit,
-                cursor_byte,
-                &preedit_marks,
-            )?]
-        };
-
-        let replacement_end = first + composed.len();
-        let additional_items = composed.len() - 1;
-
-        views.splice(first..=last, composed);
-
-        if let Some((kind, source_range, replacement_range, projected_count)) = list_projection {
-            let list = Arc::new(ListView::new(
-                kind,
-                source_range.clone(),
-                projected_count + additional_items,
-            ));
-            let mut projected_index = 0;
-
-            views = views
-                .into_iter()
-                .enumerate()
-                .map(|(view_index, view)| {
-                    let item_range = view
-                        .container()
-                        .and_then(|container| container.list_item())
-                        .filter(|item| item.list().range() == &source_range)
-                        .map(|item| item.range().clone());
-
-                    let Some(item_range) = item_range else {
-                        return view;
-                    };
-
-                    let range = if first <= view_index && view_index < replacement_end {
-                        replacement_range.clone()
-                    } else {
-                        item_range
-                    };
-
-                    let container = Arc::new(ContainerView::in_list(
-                        range,
-                        projected_index,
-                        Arc::clone(&list),
-                    ));
-
-                    projected_index += 1;
-
-                    view.with_container(container)
-                })
-                .collect();
+                preedit.len(),
+                piece,
+            )?);
         }
 
-        Ok(views)
+        prefix.extend(source);
+
+        if prefix.len() != containers.len() {
+            return Err(DocumentError::InvalidDocument(
+                "composition view and container counts differ".to_owned(),
+            ));
+        }
+
+        Ok(prefix
+            .into_iter()
+            .zip(containers)
+            .map(|(view, container)| view.with_projected_container(container))
+            .collect())
     }
 
     pub(crate) fn ensure_inline_formatting_allowed(
@@ -901,110 +809,45 @@ impl Document {
         })
     }
 
-    /// Keeps quoted composition preview and commit on the same support boundary.
-    ///
-    /// Top-level mixed-kind composition retains its existing behavior.
+    /// Checks the source range before preparing a composition candidate.
     pub(crate) fn ensure_composition_allowed(
         &self,
         selection: TextSelection,
     ) -> Result<(), DocumentError> {
-        self.validate_selection(selection)?;
-        let first_list = self.list_item_context(selection.from())?;
+        self.ensure_text_edit_allowed(selection)?;
 
-        let last_list = self.list_item_context(selection.to())?;
-
-        if first_list.is_some() || last_list.is_some() {
-            if first_list.is_some() != last_list.is_some() {
-                return Err(DocumentError::TransformFailed(
-                    "composition across list and non-list containers is not supported yet"
-                        .to_owned(),
-                ));
-            }
-
-            self.ensure_text_edit_allowed(selection)?;
-            return self.schema.scope(|| {
-                let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
-
-                // Preview and commit require the complete projected list
-                // to stay within the currently supported item shape.
-                for index in 0..first.list.node.child_count() {
-                    let item = first.list.node.maybe_child(index).ok_or_else(|| {
-                        DocumentError::InvalidDocument("list item is missing".to_owned())
-                    })?;
-
-                    ensure_supported_item(item)?;
-                }
-
-                Ok(())
-            });
-        }
-        if selection.is_empty() {
-            self.schema.scope(|| {
-                TextBlockSource::resolve(&self.node, selection.head().utf16_offset())?
-                    .editing_context()
-                    .map(|_| ())
-            })?;
-
-            return Ok(());
-        }
-
+        // Cross-block edits already validate affected root containers.
+        // A local edit in a list item normally validates only that item,
+        // but composition also projects its siblings and list metadata.
         let from = selection.from().utf16_offset();
         let to = selection.to().utf16_offset();
 
         self.schema.scope(|| {
-               let first = TextBlockSource::resolve(&self.node, from)?
-                   .editing_context()?;
+            let first = TextBlockSource::resolve(&self.node, from)?;
+            let last = TextBlockSource::resolve(&self.node, to)?;
 
-               let last = TextBlockSource::resolve(&self.node, to)?
-                   .editing_context()?;
+            if first.depth != 3 || last.depth != 3 {
+                return Ok(());
+            }
 
-               if first.blockquote.is_none() && last.blockquote.is_none() {
-                   return Ok(());
-               }
+            if list_item_relation(&self.node, from, to)? != ListItemRelation::SameItem {
+                return Ok(());
+            }
 
-               if first.blockquote != last.blockquote {
-                   return Err(DocumentError::InvalidDocument(
-                       "composition across blockquote boundaries is not supported yet"
-                           .to_owned(),
-                   ));
-               }
+            let item = ListItemSource::resolve(&self.node, from)?;
 
-               let mixed_kind_error = || {
-                   DocumentError::InvalidDocument(
-                       "composition across different text block kinds inside a blockquote is not supported yet"
-                           .to_owned(),
-                   )
-               };
+            for index in 0..item.list.node.child_count() {
+                let sibling = item.list.node.maybe_child(index).ok_or_else(|| {
+                    DocumentError::InvalidDocument("list item is missing".to_owned())
+                })?;
 
-               if first.kind != last.kind {
-                   return Err(mixed_kind_error());
-               }
+                ensure_supported_item(sibling)?;
+            }
 
-               for source in text_blocks(&self.node)? {
-                   if !source.is_touched_by(from, to) {
-                       continue;
-                   }
-
-                   let context = source.editing_context()?;
-
-                   if context.blockquote != first.blockquote {
-                       return Err(DocumentError::InvalidDocument(
-                           "composition across blockquote boundaries is not supported yet"
-                               .to_owned(),
-                       ));
-                   }
-
-                   if context.kind != first.kind {
-                       return Err(mixed_kind_error());
-                   }
-               }
-
-               Ok(())
-           })
+            Ok(())
+        })
     }
 
-    /// Resolves local list editing facts without enabling generic
-    /// paragraph joins or cross-item replacement.
     pub(crate) fn list_item_context(
         &self,
         position: Position,
@@ -1030,41 +873,111 @@ impl Document {
             }))
         })
     }
+}
 
-    /// Applies the same composition support boundary to preview and commit.
-    pub(crate) fn ensure_composition_text_allowed(
-        &self,
-        selection: TextSelection,
-        text: &str,
-    ) -> Result<(), DocumentError> {
-        self.ensure_composition_allowed(selection)?;
+fn candidate_preedit_pieces(
+    views: &[ParagraphView],
+    inserted_end: Position,
+    raw: &str,
+    cursor: usize,
+) -> Result<(Vec<PreeditPiece>, std::ops::Range<usize>), DocumentError> {
+    let invalid = || {
+        DocumentError::InvalidDocument(
+            "inserted preedit does not match the candidate text blocks".to_owned(),
+        )
+    };
 
-        if self.list_item_context(selection.from())?.is_none() {
-            return Ok(());
+    // inserted_end is the actual, unsnapped endpoint returned by the
+    // replacement transaction, not the end of the original selection.
+    let (end_index, end_byte) = views
+        .iter()
+        .enumerate()
+        .find_map(|(index, view)| {
+            view.byte_at_candidate_position(inserted_end)
+                .map(|byte| (index, byte))
+        })
+        .ok_or_else(invalid)?;
+
+    let mut pieces: Vec<_> = (0..views.len())
+        .map(|_| PreeditPiece {
+            raw: 0..0,
+            separator: None,
+            display: 0..0,
+            cursor: None,
+            contracted_lfs: Vec::new(),
+        })
+        .collect();
+
+    // A code block contains normalized LF in one text block. Native
+    // offsets still address the original raw preedit, including both
+    // bytes of CRLF.
+    if views[end_index].kind() == TextBlockKind::CodeBlock {
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let start = end_byte.checked_sub(normalized.len()).ok_or_else(invalid)?;
+
+        if views[end_index].text().get(start..end_byte) != Some(normalized.as_str()) {
+            return Err(invalid());
         }
 
-        self.schema.scope(|| {
-            let first = ListItemSource::resolve(&self.node, selection.from().utf16_offset())?;
+        let contracted_lfs: Vec<_> = raw.match_indices("\r\n").map(|(cr, _)| cr + 1).collect();
 
-            let last = ListItemSource::resolve(&self.node, selection.to().utf16_offset())?;
+        let removed = contracted_lfs.partition_point(|&lf| lf < cursor);
 
-            let removed_items = last.index - first.index;
+        pieces[end_index] = PreeditPiece {
+            raw: 0..raw.len(),
+            separator: None,
+            display: start..end_byte,
+            cursor: Some(start + cursor - removed),
+            contracted_lfs,
+        };
 
-            let remaining_count = first.list.node.child_count() - removed_items;
-
-            let added_items = super::view::list_preedit_items(text).len() - 1;
-
-            let projected_count = remaining_count.checked_add(added_items).ok_or_else(|| {
-                DocumentError::InvalidDocument("projected list item count overflowed".to_owned())
-            })?;
-
-            if let super::list::ListKind::Ordered { order } = first.list.kind {
-                super::schema::validate_ordered_list_numbering(order, projected_count)?;
-            }
-
-            Ok(())
-        })
+        return Ok((pieces, end_index..end_index + 1));
     }
+
+    // Paragraphs, quoted text and list items use structural splits.
+    // This splitter preserves empty/trailing pieces and raw CRLF ranges.
+    let items = list_preedit_items(raw);
+    let first_index = (end_index + 1)
+        .checked_sub(items.len())
+        .ok_or_else(invalid)?;
+
+    for (line, item) in items.iter().enumerate() {
+        let index = first_index + line;
+        let view = &views[index];
+
+        let display_end = if index == end_index {
+            end_byte
+        } else {
+            view.text().len()
+        };
+
+        let display_start = display_end
+            .checked_sub(item.text.len())
+            .ok_or_else(invalid)?;
+
+        if view.text().get(display_start..display_end) != raw.get(item.text.clone()) {
+            return Err(invalid());
+        }
+
+        let local_cursor = if item.text.start <= cursor && cursor <= item.text.end {
+            Some(display_start + (cursor - item.text.start))
+        } else if line > 0 && items[line - 1].text.end < cursor && cursor < item.text.start {
+            // Between CR and LF, place the caret downstream.
+            Some(display_start)
+        } else {
+            None
+        };
+
+        pieces[index] = PreeditPiece {
+            raw: item.text.clone(),
+            separator: item.separator.clone(),
+            display: display_start..display_end,
+            cursor: local_cursor,
+            contracted_lfs: Vec::new(),
+        };
+    }
+
+    Ok((pieces, first_index..end_index + 1))
 }
 
 #[cfg(test)]
@@ -1344,11 +1257,17 @@ mod tests {
             Position::from_utf16_offset(3),
         );
 
-        assert!(
-            document
-                .composition_paragraph_views(mixed, "X", Some(1), None,)
-                .is_err()
+        let views = document
+            .composition_paragraph_views(mixed, "X", Some(1), None)
+            .expect("preview across quoted heading and paragraph");
+
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].text(), "AXD");
+        assert_eq!(
+            views[0].kind(),
+            crate::document::TextBlockKind::Heading { level: 2 },
         );
+        assert!(views[0].container().is_some());
 
         let single = TextSelection::new(
             Position::from_utf16_offset(4),

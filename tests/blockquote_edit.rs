@@ -308,3 +308,101 @@ fn removing_a_quote_rejects_a_selection_touching_outside_content() {
     assert!(!editor.can_undo());
     assert!(editor.is_composition_context_current(&context));
 }
+
+#[test]
+fn cross_container_deletion_preserves_unselected_quote_content() {
+    let quote = |content: Vec<Value>| {
+        json!({
+            "type": "blockquote",
+            "content": content,
+        })
+    };
+
+    let cases = vec![
+        (
+            vec![
+                quote(vec![paragraph("before"), paragraph("abcd")]),
+                paragraph("efgh"),
+                paragraph("outside"),
+            ],
+            vec![
+                quote(vec![paragraph("before"), paragraph("abgh")]),
+                paragraph("outside"),
+            ],
+            12,
+            19,
+            12,
+        ),
+        (
+            vec![
+                paragraph("abcd"),
+                quote(vec![paragraph("efgh"), paragraph("keep")]),
+                paragraph("outside"),
+            ],
+            vec![
+                paragraph("abgh"),
+                quote(vec![paragraph("keep")]),
+                paragraph("outside"),
+            ],
+            3,
+            10,
+            3,
+        ),
+        (
+            vec![
+                quote(vec![paragraph("abcd")]),
+                quote(vec![paragraph("efgh"), paragraph("keep")]),
+                paragraph("outside"),
+            ],
+            vec![
+                quote(vec![paragraph("abgh")]),
+                quote(vec![paragraph("keep")]),
+                paragraph("outside"),
+            ],
+            4,
+            12,
+            4,
+        ),
+    ];
+
+    for (source, expected, from, to, cursor) in cases {
+        for reverse in [false, true] {
+            let mut editor = editor_with(source.clone());
+
+            let selection = if reverse {
+                TextSelection::new(position(to), position(from))
+            } else {
+                TextSelection::new(position(from), position(to))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("select cross-container range");
+
+            let original = document_json(&editor);
+
+            editor
+                .delete_selection()
+                .expect("delete cross-container range");
+
+            let expected = json!({
+                "type": "doc",
+                "content": expected,
+            });
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+
+            editor.undo().expect("undo deletion");
+
+            assert_eq!(document_json(&editor), original);
+            assert_eq!(editor.selection(), selection);
+            assert!(!editor.can_undo());
+
+            editor.redo().expect("redo deletion");
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+        }
+    }
+}

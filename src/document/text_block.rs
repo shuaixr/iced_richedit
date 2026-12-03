@@ -211,47 +211,121 @@ pub(super) fn inline_kind_at(
     Ok(source.editing_context()?.kind)
 }
 
-pub(super) fn ensure_editable_range(
+pub(super) fn ensure_supported_edit_range(
     root: &DynamicNode,
     from: usize,
     to: usize,
 ) -> Result<(), DocumentError> {
-    let blocks = text_blocks(root)?;
-
-    let context_at = |offset: usize| {
-        blocks
-            .iter()
-            .find(|source| source.content_start() <= offset && offset <= source.content_end())
-            .ok_or(DocumentError::InvalidPosition { position: offset })?
-            .editing_context()
-    };
-
-    let first = context_at(from)?;
-    let last = context_at(to)?;
-
-    if first.blockquote != last.blockquote {
+    if from > to {
         return Err(DocumentError::TransformFailed(
-            "text replacement across blockquote boundaries is not supported yet".to_owned(),
+            "text range start is after range end".to_owned(),
         ));
     }
 
-    for source in &blocks {
-        if !source.is_touched_by(from, to) {
-            continue;
+    let first = TextBlockSource::resolve(root, from)?;
+    let last = TextBlockSource::resolve(root, to)?;
+
+    inline_kind_at(root, from)?;
+    inline_kind_at(root, to)?;
+
+    if first.before() == last.before() {
+        return ensure_supported_edit_leaf(first.node, false);
+    }
+
+    let mut before = 0;
+
+    for index in 0..root.child_count() {
+        let node = root.maybe_child(index).ok_or_else(|| {
+            DocumentError::InvalidDocument("document block is missing".to_owned())
+        })?;
+        let after = before + node.node_size();
+
+        if before <= to && from < after {
+            ensure_supported_edit_root(node)?;
         }
 
-        let context = source.editing_context()?;
+        before = after;
+    }
 
-        if context.blockquote != first.blockquote {
+    Ok(())
+}
+
+fn ensure_supported_edit_root(node: &DynamicNode) -> Result<(), DocumentError> {
+    if !node.is_block() || node.is_atom() || node.r#type().is_isolating() {
+        return Err(DocumentError::TransformFailed(
+            "range editing requires non-atomic, non-isolating blocks".to_owned(),
+        ));
+    }
+
+    node.check().map_err(DocumentError::InvalidDocument)?;
+
+    match node.r#type().name() {
+        "paragraph" | "heading" | "code_block" => ensure_supported_edit_leaf(node, false),
+        "blockquote" => {
+            for index in 0..node.child_count() {
+                let child = node.maybe_child(index).ok_or_else(|| {
+                    DocumentError::InvalidDocument("quoted block is missing".to_owned())
+                })?;
+
+                ensure_supported_edit_leaf(child, true)?;
+            }
+
+            Ok(())
+        }
+        "bullet_list" | "ordered_list" => {
+            if node.r#type().name() == "ordered_list" {
+                super::schema::ordered_list_order(node)?;
+            }
+
+            for index in 0..node.child_count() {
+                let item = node.maybe_child(index).ok_or_else(|| {
+                    DocumentError::InvalidDocument("list item is missing".to_owned())
+                })?;
+
+                let paragraph = super::list::ensure_supported_item(item)?;
+
+                ensure_supported_edit_leaf(paragraph, false)?;
+            }
+
+            Ok(())
+        }
+        _ => Err(DocumentError::TransformFailed(
+            "range editing encountered an unsupported container".to_owned(),
+        )),
+    }
+}
+
+fn ensure_supported_edit_leaf(node: &DynamicNode, quoted: bool) -> Result<(), DocumentError> {
+    if !node.is_textblock() || node.is_atom() || node.r#type().is_isolating() {
+        return Err(DocumentError::TransformFailed(
+            "range editing requires a supported text block".to_owned(),
+        ));
+    }
+
+    let kind = TextBlockKind::from_node(node)?;
+
+    if quoted && !kind.is_quoted_text() {
+        return Err(DocumentError::TransformFailed(
+            "quoted range editing supports paragraphs and headings".to_owned(),
+        ));
+    }
+
+    node.check().map_err(DocumentError::InvalidDocument)?;
+
+    for index in 0..node.child_count() {
+        let child = node.maybe_child(index).ok_or_else(|| {
+            DocumentError::InvalidDocument("inline content is missing".to_owned())
+        })?;
+
+        if !child.is_text() && child.r#type().name() != "hard_break" {
             return Err(DocumentError::TransformFailed(
-                "text replacement across blockquote boundaries is not supported yet".to_owned(),
+                "range editing encountered unsupported inline content".to_owned(),
             ));
         }
     }
 
     Ok(())
 }
-
 fn collect_children<'a>(
     parent: &'a DynamicNode,
     content_start: usize,

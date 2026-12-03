@@ -1,3 +1,4 @@
+mod composition;
 mod container;
 mod error;
 mod list;

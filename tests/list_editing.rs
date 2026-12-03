@@ -380,40 +380,6 @@ fn blocked_container_boundary_deletion_preserves_redo_and_context() {
 }
 
 #[test]
-fn cross_list_replacement_remains_rejected_without_state_changes() {
-    let mut editor = editor_with(vec![ordered_list(7, &["A"]), ordered_list(9, &["B"])]);
-    editor.set_list_order(2).expect("change order");
-    editor.undo().expect("create redo");
-
-    editor
-        .set_selection(TextSelection::new(position(11), position(3)))
-        .expect("reverse cross-list selection");
-
-    let original = document_json(&editor);
-    let selection = editor.selection();
-    let context = editor.composition_context();
-
-    for command in 0..7 {
-        let result = match command {
-            0 => editor.delete_selection(),
-            1 => editor.insert_text("X"),
-            2 => editor.paste_text("X"),
-            3 => editor.split_paragraph(),
-            4 => editor.insert_hard_break(),
-            5 => editor.commit_composition("中"),
-            6 => editor.paste_text("X\nY"),
-            _ => unreachable!(),
-        };
-
-        assert!(result.is_err());
-        assert_eq!(document_json(&editor), original);
-        assert_eq!(editor.selection(), selection);
-        assert!(editor.can_redo());
-        assert!(editor.is_composition_context_current(&context));
-    }
-}
-
-#[test]
 fn hard_break_preserves_item_structure_marks_and_history() {
     let mut editor = editor_with(vec![ordered_list(7, &["AB"])]);
 
@@ -1794,28 +1760,514 @@ fn list_to_following_paragraph_replacement_preserves_marks_and_grapheme_boundari
 }
 
 #[test]
-fn list_to_following_paragraph_composition_remains_rejected_atomically() {
-    let mut editor = editor_with(vec![ordered_list(7, &["ab"]), paragraph("cd")]);
+fn supported_cross_block_deletion_preserves_structure_cursor_and_history() {
+    let code = |text: &str| {
+        json!({
+            "type": "code_block",
+            "content": [{"type": "text", "text": text}],
+        })
+    };
 
-    editor.set_list_order(8).expect("change numbering");
-    editor.undo().expect("prepare redo");
+    let rich_suffix = json!({
+        "type": "paragraph",
+        "content": [
+            {"type": "text", "text": "abgh"},
+            {"type": "hard_break"},
+            {"type": "text", "text": "ij"},
+        ],
+    });
 
-    let selection = TextSelection::new(position(4), position(10));
+    let cases = vec![
+        (
+            vec![code("abcd"), paragraph("efgh")],
+            vec![code("abgh")],
+            3,
+            9,
+            3,
+        ),
+        (
+            vec![paragraph("abcd"), code("efgh\nij")],
+            vec![rich_suffix.clone()],
+            3,
+            9,
+            3,
+        ),
+        (
+            vec![
+                ordered_list(7, &["first", "abcd", "selected"]),
+                paragraph("middle"),
+                code("efgh\nij"),
+                paragraph("tail"),
+            ],
+            vec![
+                list(true, vec![paragraph("first"), rich_suffix]),
+                paragraph("tail"),
+            ],
+            14,
+            42,
+            14,
+        ),
+        (
+            vec![paragraph("abcd"), ordered_list(20, &["efgh", "tail"])],
+            vec![paragraph("abgh"), ordered_list(21, &["tail"])],
+            3,
+            11,
+            3,
+        ),
+        (
+            vec![
+                ordered_list(3, &["first", "abcd"]),
+                ordered_list(20, &["efgh", "tail"]),
+            ],
+            vec![
+                ordered_list(3, &["first", "abgh"]),
+                ordered_list(21, &["tail"]),
+            ],
+            14,
+            24,
+            14,
+        ),
+    ];
+
+    for (source, expected, from, to, cursor) in cases {
+        for reverse in [false, true] {
+            let mut editor = editor_with(source.clone());
+
+            let selection = if reverse {
+                TextSelection::new(position(to), position(from))
+            } else {
+                TextSelection::new(position(from), position(to))
+            };
+
+            editor.set_selection(selection).expect("select range");
+
+            let original = document_json(&editor);
+
+            editor.delete_selection().expect("delete supported range");
+
+            let expected = json!({
+                "type": "doc",
+                "content": expected,
+            });
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+
+            editor.undo().expect("undo deletion");
+
+            assert_eq!(document_json(&editor), original);
+            assert_eq!(editor.selection(), selection);
+            assert!(!editor.can_undo());
+
+            editor.redo().expect("redo deletion");
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+        }
+    }
+}
+
+#[test]
+fn cross_list_direct_commands_preserve_the_independent_suffix_numbering() {
+    let with_break = json!({
+        "type": "paragraph",
+        "content": [
+            {"type": "text", "text": "ab"},
+            {"type": "hard_break"},
+            {"type": "text", "text": "gh"},
+        ],
+    });
+
+    for reverse in [false, true] {
+        for command in 0..6 {
+            let mut editor = editor_with(vec![
+                ordered_list(3, &["abcd"]),
+                ordered_list(20, &["efgh", "tail"]),
+            ]);
+
+            let selection = if reverse {
+                TextSelection::new(position(15), position(5))
+            } else {
+                TextSelection::new(position(5), position(15))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("select cross-list range");
+
+            let original = document_json(&editor);
+
+            let (left, cursor) = match command {
+                0 => {
+                    editor.delete_selection().expect("delete");
+                    (ordered_list(3, &["abgh"]), 5)
+                }
+                1 => {
+                    editor.insert_text("X").expect("insert");
+                    (ordered_list(3, &["abXgh"]), 6)
+                }
+                2 => {
+                    editor.paste_text("X").expect("paste");
+                    (ordered_list(3, &["abXgh"]), 6)
+                }
+                3 => {
+                    editor.split_paragraph().expect("split");
+                    (ordered_list(3, &["ab", "gh"]), 9)
+                }
+                4 => {
+                    editor.insert_hard_break().expect("hard break");
+
+                    let mut left = list(true, vec![with_break.clone()]);
+                    left["attrs"]["order"] = json!(3);
+
+                    (left, 6)
+                }
+                5 => {
+                    editor.paste_text("X\nY").expect("multiline paste");
+
+                    (ordered_list(3, &["abX", "Ygh"]), 11)
+                }
+                _ => unreachable!(),
+            };
+
+            let expected = json!({
+                "type": "doc",
+                "content": [
+                    left,
+                    ordered_list(21, &["tail"]),
+                ],
+            });
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+
+            editor.undo().expect("undo command");
+
+            assert_eq!(document_json(&editor), original);
+            assert_eq!(editor.selection(), selection);
+            assert!(!editor.can_undo());
+
+            editor.redo().expect("redo command");
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(cursor)),);
+        }
+    }
+}
+
+#[test]
+fn incompatible_code_suffix_formatting_is_preserved_with_a_left_cursor() {
+    let mut editor = editor_with(vec![
+        json!({
+            "type": "code_block",
+            "content": [{"type": "text", "text": "abcd"}],
+        }),
+        json!({
+            "type": "paragraph",
+            "content": [{
+                "type": "text",
+                "text": "efgh",
+                "marks": [{"type": "strong"}],
+            }],
+        }),
+    ]);
 
     editor
-        .set_selection(selection)
-        .expect("select across blocks");
+        .set_selection(TextSelection::new(position(9), position(3)))
+        .expect("select mixed range");
 
     let original = document_json(&editor);
-    let context = editor.composition_context();
+    let selection = editor.selection();
 
-    for text in ["X", "X\nY"] {
-        assert!(editor.commit_composition(text).is_err());
+    editor
+        .delete_selection()
+        .expect("delete without removing formatting");
+
+    assert_eq!(
+        document_json(&editor),
+        json!({
+            "type": "doc",
+            "content": [
+                {
+                    "type": "code_block",
+                    "content": [{"type": "text", "text": "ab"}],
+                },
+                {
+                    "type": "paragraph",
+                    "content": [{
+                        "type": "text",
+                        "text": "gh",
+                        "marks": [{"type": "strong"}],
+                    }],
+                },
+            ],
+        }),
+    );
+
+    assert_eq!(editor.selection(), TextSelection::cursor(position(3)),);
+
+    editor.undo().expect("undo");
+
+    assert_eq!(document_json(&editor), original);
+    assert_eq!(editor.selection(), selection);
+}
+
+#[test]
+fn deleting_an_empty_left_code_prefix_preserves_the_right_paragraph_type() {
+    let mut editor = editor_with(vec![
+        json!({
+            "type": "code_block",
+            "content": [{"type": "text", "text": "abcd"}],
+        }),
+        paragraph("efgh"),
+    ]);
+
+    editor
+        .set_selection(TextSelection::new(position(1), position(9)))
+        .expect("select empty left prefix");
+
+    editor.delete_selection().expect("delete range");
+
+    assert_eq!(
+        document_json(&editor),
+        json!({
+            "type": "doc",
+            "content": [paragraph("gh")],
+        }),
+    );
+
+    assert_eq!(editor.selection(), TextSelection::cursor(position(1)),);
+}
+
+#[test]
+fn cross_list_deletion_snaps_combining_and_emoji_junctions_before_typing() {
+    let cases = [("a", "\u{0301}Z", 5), ("👩", "\u{200d}👩Z", 8)];
+
+    for (prefix, suffix, cursor_offset) in cases {
+        for reverse in [false, true] {
+            let left = format!("{prefix}X");
+            let joined = format!("{prefix}{suffix}");
+
+            let from = 3 + prefix.encode_utf16().count();
+            let to = 10 + prefix.encode_utf16().count();
+
+            let mut editor = editor_with(vec![
+                ordered_list(3, &[left.as_str()]),
+                ordered_list(20, &[suffix, "tail"]),
+            ]);
+
+            let selection = if reverse {
+                TextSelection::new(position(to), position(from))
+            } else {
+                TextSelection::new(position(from), position(to))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("select cross-list Unicode range");
+
+            let original = document_json(&editor);
+
+            editor.delete_selection().expect("delete Unicode range");
+
+            let deleted = json!({
+                "type": "doc",
+                "content": [
+                    ordered_list(3, &[joined.as_str()]),
+                    ordered_list(21, &["tail"]),
+                ],
+            });
+
+            assert_eq!(document_json(&editor), deleted);
+            assert_eq!(
+                editor.selection(),
+                TextSelection::cursor(position(cursor_offset)),
+            );
+
+            editor
+                .insert_text("Q")
+                .expect("type after combined grapheme");
+
+            let cluster = joined.strip_suffix('Z').expect("unselected tail character");
+            let typed = format!("{cluster}QZ");
+
+            let inserted = json!({
+                "type": "doc",
+                "content": [
+                    ordered_list(3, &[typed.as_str()]),
+                    ordered_list(21, &["tail"]),
+                ],
+            });
+
+            assert_eq!(document_json(&editor), inserted);
+            assert_eq!(
+                editor.selection(),
+                TextSelection::cursor(position(cursor_offset + 1)),
+            );
+
+            editor.undo().expect("undo typing");
+
+            assert_eq!(document_json(&editor), deleted);
+            assert_eq!(
+                editor.selection(),
+                TextSelection::cursor(position(cursor_offset)),
+            );
+
+            editor.undo().expect("undo deletion");
+
+            assert_eq!(document_json(&editor), original);
+            assert_eq!(editor.selection(), selection);
+            assert!(!editor.can_undo());
+
+            editor.redo().expect("redo deletion");
+
+            assert_eq!(document_json(&editor), deleted);
+            assert_eq!(
+                editor.selection(),
+                TextSelection::cursor(position(cursor_offset)),
+            );
+
+            editor.redo().expect("redo typing");
+
+            assert_eq!(document_json(&editor), inserted);
+            assert_eq!(
+                editor.selection(),
+                TextSelection::cursor(position(cursor_offset + 1)),
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_cross_list_multiline_paste_preserves_document_history_marks_and_context() {
+    for reverse in [false, true] {
+        let mut editor = editor_with(vec![
+            ordered_list(u32::MAX, &["abcd"]),
+            ordered_list(20, &["efgh", "tail"]),
+        ]);
+
+        editor.set_list_order(1).expect("create order change");
+        editor.undo().expect("create redo");
+
+        let selection = if reverse {
+            TextSelection::new(position(15), position(5))
+        } else {
+            TextSelection::new(position(5), position(15))
+        };
+
+        editor
+            .set_selection(selection)
+            .expect("select cross-list range");
+
+        let original = document_json(&editor);
+        let stored_marks = editor.stored_marks().map(|marks| marks.to_vec());
+        let context = editor.composition_context();
+
+        assert!(!editor.can_undo());
+        assert!(editor.can_redo());
+
+        // Range deletion first separates the right list's tail and joins
+        // the retained text. The pasted LF then requires a second item
+        // in a list whose starting order is already u32::MAX.
+        assert!(editor.paste_text("X\nY").is_err());
 
         assert_eq!(document_json(&editor), original);
         assert_eq!(editor.selection(), selection);
-        assert!(editor.can_redo());
+        assert_eq!(editor.stored_marks(), stored_marks.as_deref());
         assert!(!editor.can_undo());
+        assert!(editor.can_redo());
         assert!(editor.is_composition_context_current(&context));
+
+        editor.redo().expect("redo survives failed paste");
+
+        assert_eq!(
+            document_json(&editor),
+            json!({
+                "type": "doc",
+                "content": [
+                    ordered_list(1, &["abcd"]),
+                    ordered_list(20, &["efgh", "tail"]),
+                ],
+            }),
+        );
+
+        editor.undo().expect("undo surviving redo");
+
+        assert_eq!(document_json(&editor), original);
+    }
+}
+
+#[test]
+fn cross_container_composition_commits_once_and_preserves_right_list_numbering() {
+    for right_is_list in [false, true] {
+        for reverse in [false, true] {
+            for raw in ["中", "中\r\n😀"] {
+                let right = if right_is_list {
+                    ordered_list(20, &["efgh", "tail"])
+                } else {
+                    paragraph("efgh")
+                };
+
+                let mut editor = editor_with(vec![ordered_list(3, &["abcd"]), right]);
+
+                editor.set_list_order(1).expect("create order change");
+                editor.undo().expect("prepare redo");
+
+                let from = position(5);
+                let to = position(if right_is_list { 15 } else { 13 });
+
+                let selection = if reverse {
+                    TextSelection::new(to, from)
+                } else {
+                    TextSelection::new(from, to)
+                };
+
+                editor.set_selection(selection).expect("select range");
+
+                let original = document_json(&editor);
+                let context = editor.composition_context();
+
+                editor
+                    .commit_composition_in_context(&context, raw)
+                    .expect("commit cross-container composition");
+
+                let first_list = if raw == "中" {
+                    ordered_list(3, &["ab中gh"])
+                } else {
+                    ordered_list(3, &["ab中", "😀gh"])
+                };
+
+                let mut content = vec![first_list];
+
+                if right_is_list {
+                    content.push(ordered_list(21, &["tail"]));
+                }
+
+                let expected = json!({"type": "doc", "content": content});
+                let cursor = TextSelection::cursor(position(if raw == "中" { 6 } else { 12 }));
+
+                assert_eq!(document_json(&editor), expected);
+                assert_eq!(editor.selection(), cursor);
+                assert!(!editor.can_redo());
+
+                assert!(!editor.is_composition_context_current(&context));
+
+                assert!(
+                    editor
+                        .commit_composition_in_context(&context, "迟到")
+                        .is_err()
+                );
+                assert_eq!(document_json(&editor), expected);
+
+                editor.undo().expect("undo one commit");
+                assert_eq!(document_json(&editor), original);
+                assert_eq!(editor.selection(), selection);
+                assert!(!editor.can_undo());
+
+                editor.redo().expect("redo commit");
+                assert_eq!(document_json(&editor), expected);
+                assert_eq!(editor.selection(), cursor);
+            }
+        }
     }
 }

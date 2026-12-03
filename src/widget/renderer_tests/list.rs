@@ -936,6 +936,91 @@ fn native_list_composition_commit_matches_preview_and_undo_redo() {
 }
 
 #[test]
+fn cross_list_preedit_preserves_the_right_tail_marker_and_column() {
+    let renderer = new_renderer();
+    let raw = "中\n😀";
+
+    // Read the text used to shape the marker, not the document's list metadata.
+    let row = |tree: &Tree, index: usize| {
+        let state = tree.state.downcast_ref::<State>();
+        let paragraph = &state.paragraphs[index];
+        let view = paragraph.view.as_ref().expect("paragraph view");
+        let marker = paragraph.marker.as_ref().expect("ordered list marker");
+
+        assert_eq!(marker.origin.y, paragraph.origin.y);
+
+        (
+            view.text().to_owned(),
+            marker.paragraph.buffer().lines[0].text().to_owned(),
+            marker.origin.x,
+            paragraph.origin.x,
+        )
+    };
+
+    for reverse in [false, true] {
+        let mut editor = editor_with(vec![
+            list("ordered_list", 3, &["abcd"]),
+            list("ordered_list", 998, &["efgh", "tail"]),
+        ]);
+
+        let from = Position::from_utf16_offset(5);
+        let to = Position::from_utf16_offset(15);
+        let selection = if reverse {
+            TextSelection::new(to, from)
+        } else {
+            TextSelection::new(from, to)
+        };
+        editor
+            .set_selection(selection)
+            .expect("select across lists");
+
+        let mut tree = new_tree(&editor);
+        layout_editor(&editor, &mut tree, &renderer, WIDTH);
+
+        let (_, _, _, left_body_x) = row(&tree, 0);
+        let tail_before = row(&tree, 2);
+
+        assert_eq!(tail_before.0, "tail");
+        assert_eq!(tail_before.1, "999.");
+        assert!(left_body_x < tail_before.3);
+
+        tree.state
+            .downcast_mut::<State>()
+            .ime
+            .handle(&input_method::Event::Opened, &editor);
+        update_list_preedit(&mut tree, &editor, raw, raw.len()..raw.len());
+        layout_editor(&editor, &mut tree, &renderer, WIDTH);
+
+        let assert_split_layout = |tree: &Tree| {
+            assert_eq!(tree.state.downcast_ref::<State>().paragraphs.len(), 3);
+
+            for (index, text, label) in [(0, "ab中", "3."), (1, "😀gh", "4.")] {
+                let (actual_text, actual_label, _, body_x) = row(tree, index);
+                assert_eq!(actual_text, text);
+                assert_eq!(actual_label, label);
+                assert_eq!(body_x, left_body_x);
+            }
+
+            // The right tail keeps both its marker origin and its body origin.
+            assert_eq!(row(tree, 2), tail_before);
+        };
+
+        assert_split_layout(&tree);
+
+        let action = tree
+            .state
+            .downcast_mut::<State>()
+            .ime
+            .handle(&input_method::Event::Commit(raw.to_owned()), &editor)
+            .expect("contextual commit action");
+        editor.apply(action).expect("commit across lists");
+        layout_editor(&editor, &mut tree, &renderer, WIDTH);
+
+        assert_split_layout(&tree);
+    }
+}
+
+#[test]
 fn multiline_list_preedit_handles_empty_item_geometry_and_cancellation() {
     let renderer = new_renderer();
 
@@ -1396,10 +1481,9 @@ fn final_list_empty_row_supports_navigation_and_direct_or_automatic_reveal() {
             assert_list_caret_visible(state, end);
         }
 
-        editor.set_selection(TextSelection::new(end, first)).expect(
-            "reverse selection with head at document
- start",
-        );
+        editor
+            .set_selection(TextSelection::new(end, first))
+            .expect("reverse selection with head at document start");
 
         layout_editor(&editor, &mut tree, &renderer, width);
 

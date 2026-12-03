@@ -247,17 +247,33 @@ fn trailing_preedit_newline_has_a_caret_and_closing_preedit_removes_the_row() {
     layout_trailing(&editor, &mut tree, &renderer, 400.0, 200.0);
     {
         let state = tree.state.downcast_mut::<State>();
+
+        assert_eq!(state.paragraphs.len(), 2);
+
         let first = &state.paragraphs[0];
-        assert_eq!(first.view.as_ref().expect("composed view").text(), "A中\n");
+        let tail = &state.paragraphs[1];
+
+        assert_eq!(
+            first.view.as_ref().expect("first preedit paragraph").text(),
+            "A中"
+        );
+        assert_eq!(
+            tail.view.as_ref().expect("empty preedit paragraph").text(),
+            ""
+        );
+        assert_eq!(first.height, LINE_HEIGHT);
+        assert_eq!(tail.height, LINE_HEIGHT);
+
         let caret = state
             .caret_bounds(editor.selection().head())
             .expect("preedit tail caret");
-        assert_eq!(caret.y, first.origin.y + LINE_HEIGHT);
-        assert_eq!(first.height, LINE_HEIGHT * 2.0);
+
+        assert_eq!(caret.y, tail.origin.y);
         state.ime.close();
     }
     layout_trailing(&editor, &mut tree, &renderer, 400.0, 200.0);
     let state = tree.state.downcast_ref::<State>();
+    assert_eq!(state.paragraphs.len(), 1);
     let first = &state.paragraphs[0];
     assert_eq!(first.view.as_ref().expect("committed view").text(), "A");
     assert_eq!(first.height, LINE_HEIGHT);

@@ -311,9 +311,7 @@ pub(super) fn validate_ordered_list_numbering(
         .and_then(|count| u32::try_from(count).ok())
         .ok_or_else(|| {
             DocumentError::InvalidDocument(
-                "ordered list must contain a supported number of
- items"
-                    .to_owned(),
+                "ordered list must contain a supported number of items".to_owned(),
             )
         })?;
 

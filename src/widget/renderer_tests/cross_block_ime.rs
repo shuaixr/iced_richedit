@@ -1,4 +1,4 @@
-use super::super::{LINE_HEIGHT, RichEdit, State};
+use super::super::{RichEdit, State};
 use super::support::new_tree;
 use crate::widget::renderer_tests::support::{TestRenderer, new_renderer};
 use crate::{
@@ -317,31 +317,36 @@ fn cross_block_preedit_updates_layout_and_cancellation_restores_original_views()
             displayed_texts(&tree),
             vec![
                 "before".to_owned(),
-                format!("{PREFIX}中\n😀gh"),
+                format!("{PREFIX}中"),
+                "😀gh".to_owned(),
                 "after".to_owned(),
             ]
         );
 
         {
             let state = tree.state.downcast_ref::<State>();
-            let item = &state.paragraphs[1];
-            let view = item.view.as_ref().expect("composed view");
+            let first = state.paragraphs[1]
+                .view
+                .as_ref()
+                .expect("first preedit paragraph");
+            let second = &state.paragraphs[2];
+            let view = second.view.as_ref().expect("second preedit paragraph");
 
+            assert_eq!(first.text_position(selection.head()), None);
             assert_eq!(
                 view.text_position(selection.head()),
-                Some(TextPosition { line: 1, byte: 4 })
+                Some(TextPosition { line: 0, byte: 4 }),
             );
 
             let caret = state
                 .caret_bounds(selection.head())
                 .expect("preedit cursor geometry");
 
-            assert_eq!(caret.y, item.origin.y + LINE_HEIGHT);
+            assert_eq!(caret.y, second.origin.y);
             assert!(!state.composition_bounds().is_empty());
 
             assert!(!state.composition_selection_bounds().is_empty());
         }
-
         assert_eq!(
             editor
                 .document()
@@ -493,4 +498,284 @@ fn changing_selection_discards_cross_block_preedit_and_stale_commit() {
         original
     );
     assert!(!editor.can_undo());
+}
+
+#[test]
+fn mixed_code_preedit_keeps_the_marked_suffix_in_its_own_paragraph() {
+    let pos = Position::from_utf16_offset;
+
+    for reverse in [false, true] {
+        let document = Document::from_json(
+            &json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "code_block",
+                        "content": [{"type": "text", "text": "abcd"}]
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [{
+                            "type": "text",
+                            "text": "efgh",
+                            "marks": [{"type": "strong"}]
+                        }]
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "tail"}]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("valid mixed document");
+
+        let mut editor = EditorState::new(document).expect("editor");
+
+        let selection = if reverse {
+            TextSelection::new(pos(9), pos(3))
+        } else {
+            TextSelection::new(pos(3), pos(9))
+        };
+
+        editor.set_selection(selection).expect("select range");
+
+        let original = editor.document().to_json().expect("serialize source");
+        let context = editor.composition_context();
+
+        let preview = editor
+            .document()
+            .composition_paragraph_views(selection, "中", Some(3), None)
+            .expect("project mixed selection");
+
+        assert_eq!(
+            preview.iter().map(|view| view.text()).collect::<Vec<_>>(),
+            ["ab中", "gh", "tail"],
+        );
+
+        assert_eq!(
+            preview[1].marked_fragments().collect::<Vec<_>>(),
+            vec![("gh", &[Mark::Strong][..])],
+        );
+
+        assert_eq!(
+            preview[0].text_position(selection.head()),
+            Some(TextPosition { line: 0, byte: 5 }),
+        );
+        assert_eq!(preview[1].text_position(selection.head()), None);
+
+        // Hit testing uses source positions even though these blocks have
+        // moved in the temporary candidate.
+        assert_eq!(
+            preview[1].document_position(TextPosition { line: 0, byte: 2 }),
+            Some(pos(11)),
+        );
+        assert_eq!(
+            preview[2].document_position(TextPosition { line: 0, byte: 0 }),
+            Some(pos(13)),
+        );
+
+        assert_eq!(
+            editor.document().to_json().expect("unchanged source"),
+            original
+        );
+        assert_eq!(editor.selection(), selection);
+        assert!(editor.is_composition_context_current(&context));
+        assert!(!editor.can_undo());
+
+        editor
+            .commit_composition_in_context(&context, "中")
+            .expect("commit mixed selection");
+
+        let committed = editor
+            .document()
+            .paragraph_views()
+            .expect("committed views");
+
+        assert_eq!(preview.len(), committed.len());
+        for (temporary, installed) in preview.iter().zip(&committed) {
+            assert!(temporary.has_same_content(installed));
+        }
+
+        editor.undo().expect("undo composition");
+        assert_eq!(
+            editor.document().to_json().expect("restored source"),
+            original
+        );
+        assert_eq!(editor.selection(), selection);
+        assert!(!editor.can_undo());
+    }
+}
+
+#[test]
+fn list_through_paragraph_to_code_preedit_matches_commit_and_cancels_cleanly() {
+    let renderer = new_renderer();
+    let pos = Position::from_utf16_offset;
+
+    let item = |text: &str| {
+        json!({
+            "type": "list_item",
+            "content": [{
+                "type": "paragraph",
+                "content": [{"type": "text", "text": text}],
+            }],
+        })
+    };
+
+    for reverse in [false, true] {
+        let document = Document::from_json(
+            &json!({
+                "type": "doc",
+                "content": [
+                    {
+                        "type": "ordered_list",
+                        "attrs": {"order": 9},
+                        "content": [item("first"), item("abcd"), item("selected")],
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "middle"}],
+                    },
+                    {
+                        "type": "code_block",
+                        "content": [{"type": "text", "text": "efgh\nij"}],
+                    },
+                    {
+                        "type": "paragraph",
+                        "content": [{"type": "text", "text": "outside"}],
+                    }
+                ],
+            })
+            .to_string(),
+        )
+        .expect("valid document");
+
+        let mut editor = EditorState::new(document).expect("editor");
+
+        let selection = if reverse {
+            TextSelection::new(pos(42), pos(14))
+        } else {
+            TextSelection::new(pos(14), pos(42))
+        };
+
+        editor.set_selection(selection).expect("select range");
+
+        let original = editor.document().to_json().expect("serialize");
+        let source = editor.document().paragraph_views().expect("source views");
+        let outside = source.last().expect("outside paragraph").start();
+        let raw = "中\r\n😀";
+
+        let mut tree = new_tree(&editor);
+
+        open_composition(&mut tree, &editor);
+        update_preedit(&mut tree, &editor, raw, 4..4);
+        layout_editor(&editor, &mut tree, &renderer);
+
+        let expected = ["first", "ab中", "😀gh\nij", "outside"];
+
+        assert_eq!(displayed_texts(&tree), expected);
+
+        {
+            let state = tree.state.downcast_ref::<State>();
+            assert!(!state.has_error);
+
+            for (index, number) in [9, 10, 11].into_iter().enumerate() {
+                let view = state.paragraphs[index].view.as_ref().expect("list view");
+                let item = view
+                    .container()
+                    .and_then(|container| container.list_item())
+                    .expect("projected list item");
+
+                assert_eq!(item.index(), index);
+                assert_eq!(item.number(), Some(number));
+                assert_eq!(item.list().item_count(), 3);
+            }
+
+            let second = state.paragraphs[2].view.as_ref().expect("active item");
+
+            // Raw offset 4 lies between CR and LF. Its owner is the
+            // downstream item, before the emoji.
+            assert_eq!(
+                second.text_position(selection.head()),
+                Some(TextPosition { line: 0, byte: 0 }),
+            );
+
+            assert_eq!(
+                state.paragraphs[1]
+                    .view
+                    .as_ref()
+                    .expect("first replacement item")
+                    .text_position(selection.head()),
+                None,
+            );
+
+            assert!(state.caret_bounds(selection.head()).is_some());
+
+            assert_eq!(
+                state.paragraphs[3]
+                    .view
+                    .as_ref()
+                    .expect("outside paragraph")
+                    .document_position(TextPosition { line: 0, byte: 0 }),
+                Some(outside),
+            );
+        }
+
+        assert_eq!(editor.document().to_json().expect("unchanged"), original);
+        assert_eq!(editor.selection(), selection);
+        assert!(!editor.can_undo());
+
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.ime.cancel();
+            assert!(
+                state
+                    .ime
+                    .handle(&input_method::Event::Commit("迟到".to_owned()), &editor)
+                    .is_none()
+            );
+            state.ime.handle(&input_method::Event::Closed, &editor);
+        }
+
+        layout_editor(&editor, &mut tree, &renderer);
+        assert_eq!(displayed_texts(&tree).len(), source.len());
+        assert_eq!(editor.document().to_json().expect("after cancel"), original);
+        assert_eq!(editor.selection(), selection);
+        assert!(!editor.can_undo());
+
+        open_composition(&mut tree, &editor);
+        update_preedit(&mut tree, &editor, raw, 9..9);
+        layout_editor(&editor, &mut tree, &renderer);
+
+        let action = tree
+            .state
+            .downcast_mut::<State>()
+            .ime
+            .handle(&input_method::Event::Commit(raw.to_owned()), &editor)
+            .expect("contextual commit");
+
+        editor.apply(action).expect("apply composition");
+        layout_editor(&editor, &mut tree, &renderer);
+
+        assert_eq!(displayed_texts(&tree), expected);
+
+        let committed: serde_json::Value =
+            serde_json::from_str(&editor.document().to_json().expect("serialize commit"))
+                .expect("committed JSON");
+
+        assert_eq!(
+            committed["content"][0]["content"][2]["content"][0]["content"][1]["type"],
+            "hard_break",
+        );
+
+        editor.undo().expect("undo one composition");
+        assert_eq!(editor.document().to_json().expect("after undo"), original);
+        assert_eq!(editor.selection(), selection);
+        assert!(!editor.can_undo());
+
+        editor.redo().expect("redo composition");
+        layout_editor(&editor, &mut tree, &renderer);
+        assert_eq!(displayed_texts(&tree), expected);
+    }
 }

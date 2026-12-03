@@ -4,6 +4,7 @@ mod content;
 mod convert;
 mod editing;
 mod list;
+mod range;
 mod split_join;
 
 use crate::document::text_block::{TextBlockSource, inline_kind_at};
@@ -32,6 +33,10 @@ impl Transaction {
 
     pub fn commit(self) -> Document {
         self.finish().into_document()
+    }
+
+    pub(super) fn into_preview_document(self) -> Document {
+        Document::from_parts(self.schema, self.transform.doc)
     }
 
     fn validate_position(&self, position: Position) -> Result<usize, DocumentError> {
@@ -315,7 +320,7 @@ impl Transaction {
         // CRLF is one separator; a remaining CR is another separator.
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
 
-        self.delete_text_range(from, to)?;
+        let from = self.delete_text_range(from, to)?;
 
         if self.is_code_block_at(from)? {
             self.insert_text_with_marks(from, &normalized, &[])?;

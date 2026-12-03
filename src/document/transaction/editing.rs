@@ -400,35 +400,63 @@ mod tests {
     }
 
     #[test]
-    fn enter_rejects_cross_container_selection_before_deleting() {
-        let mut editor = editor_with(json!([
-            {
-                "type": "paragraph",
-                "content": [{"type": "text", "text": "A"}]
-            },
-            {
-                "type": "blockquote",
-                "content": [
-                    {
+    fn enter_replaces_cross_container_selection_and_restores_it_on_undo() {
+        for reverse in [false, true] {
+            let mut editor = editor_with(json!([
+                {
+                    "type": "paragraph",
+                    "content": [{"type": "text", "text": "A"}]
+                },
+                {
+                    "type": "blockquote",
+                    "content": [{
                         "type": "paragraph",
                         "content": [{"type": "text", "text": "B"}]
-                    }
+                    }]
+                }
+            ]));
+
+            let selection = if reverse {
+                TextSelection::new(position(6), position(1))
+            } else {
+                TextSelection::new(position(1), position(6))
+            };
+
+            editor
+                .set_selection(selection)
+                .expect("select cross-container content");
+
+            let original = document_json(&editor);
+            let context = editor.composition_context();
+
+            editor
+                .split_paragraph()
+                .expect("replace cross-container selection with Enter");
+
+            let expected = json!({
+                "type": "doc",
+                "content": [
+                    {"type": "paragraph"},
+                    {"type": "paragraph"}
                 ]
-            }
-        ]));
+            });
 
-        let selection = TextSelection::new(position(6), position(1));
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(3)),);
+            assert!(editor.can_undo());
 
-        editor.set_selection(selection).expect("valid selection");
+            assert!(!editor.is_composition_context_current(&context));
 
-        let original = document_json(&editor);
-        let context = editor.composition_context();
+            editor.undo().expect("undo replacement");
 
-        assert!(editor.split_paragraph().is_err());
+            assert_eq!(document_json(&editor), original);
+            assert_eq!(editor.selection(), selection);
+            assert!(!editor.can_undo());
 
-        assert_eq!(document_json(&editor), original);
-        assert_eq!(editor.selection(), selection);
-        assert!(!editor.can_undo());
-        assert!(editor.is_composition_context_current(&context));
+            editor.redo().expect("redo replacement");
+
+            assert_eq!(document_json(&editor), expected);
+            assert_eq!(editor.selection(), TextSelection::cursor(position(3)),);
+        }
     }
 }

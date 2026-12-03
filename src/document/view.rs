@@ -39,32 +39,14 @@ pub(super) fn append_text_run(runs: &mut Vec<MarkedRange>, range: Range<usize>, 
     });
 }
 
-fn append_clipped_runs(
-    target: &mut Vec<MarkedRange>,
-    source: &[MarkedRange],
-    source_range: Range<usize>,
-    display_start: usize,
-) {
-    for run in source {
-        let start = run.range.start.max(source_range.start);
-        let end = run.range.end.min(source_range.end);
-
-        if start >= end {
-            continue;
-        }
-
-        let mapped_start = display_start + start - source_range.start;
-        let mapped_end = display_start + end - source_range.start;
-
-        append_text_run(target, mapped_start..mapped_end, &run.marks);
-    }
-}
-
 struct CompositionMap {
     points: Vec<(usize, Position)>,
     preedit: Range<usize>,
     /// This item's byte range in the complete raw IME preedit.
     source_preedit: Range<usize>,
+    /// Raw CRLF pairs contracted to a single displayed LF in a code block.
+    /// Each entry is the raw byte offset of the LF in a pair.
+    contracted_lfs: Vec<usize>,
     preedit_len: usize,
     /// The following item separator in raw IME byte coordinates.
     separator: Option<Range<usize>>,
@@ -74,6 +56,22 @@ struct CompositionMap {
     cursor_byte: Option<usize>,
 }
 
+impl CompositionMap {
+    fn display_preedit_byte(&self, raw: usize) -> usize {
+        let removed = self.contracted_lfs.partition_point(|&lf| lf < raw);
+
+        self.preedit.start + (raw - self.source_preedit.start) - removed
+    }
+}
+
+/// Describes the part of the raw preedit displayed by one candidate view.
+pub(super) struct PreeditPiece {
+    pub(super) raw: Range<usize>,
+    pub(super) separator: Option<Range<usize>>,
+    pub(super) display: Range<usize>,
+    pub(super) cursor: Option<usize>,
+    pub(super) contracted_lfs: Vec<usize>,
+}
 /// A read-only text projection of one document paragraph.
 pub(crate) struct ParagraphView {
     start: Position,
@@ -119,6 +117,14 @@ impl ParagraphView {
 
     pub(super) fn with_container(mut self, container: Arc<ContainerView>) -> Self {
         self.container = Some(container);
+        self
+    }
+
+    pub(super) fn with_projected_container(
+        mut self,
+        container: Option<Arc<ContainerView>>,
+    ) -> Self {
+        self.container = container;
         self
     }
 
@@ -254,6 +260,9 @@ impl ParagraphView {
         }
 
         if let Some(composition) = &self.composition {
+            if self.text.is_empty() && composition.points.is_empty() {
+                return Some(composition.replacement_start);
+            }
             if composition.preedit.contains(&byte) {
                 return Some(composition.replacement_start);
             }
@@ -266,7 +275,13 @@ impl ParagraphView {
                 .find(|(display_byte, _)| *display_byte >= snapped)
                 .map(|(_, original)| *original)
                 .or_else(|| {
-                    (composition.preedit.start <= byte && byte <= composition.preedit.end)
+                    let owns_preedit = !composition.source_preedit.is_empty()
+                        || composition.separator.is_some()
+                        || composition.cursor_byte.is_some();
+
+                    (owns_preedit
+                        && composition.preedit.start <= byte
+                        && byte <= composition.preedit.end)
                         .then_some(composition.replacement_start)
                 });
         }
@@ -277,6 +292,115 @@ impl ParagraphView {
         let offset = self.start.utf16_offset().checked_add(local_utf16)?;
 
         Some(Position::from_utf16_offset(offset))
+    }
+
+    /// Finds a scalar boundary, including an internal insertion junction
+    /// that is not a grapheme boundary in the candidate text.
+    pub(super) fn byte_at_candidate_position(&self, position: Position) -> Option<usize> {
+        let local = position
+            .utf16_offset()
+            .checked_sub(self.start.utf16_offset())?;
+
+        let mut utf16 = 0;
+
+        for (byte, ch) in self.text.char_indices() {
+            if utf16 == local {
+                return Some(byte);
+            }
+
+            utf16 += ch.len_utf16();
+
+            if utf16 > local {
+                return None;
+            }
+        }
+
+        (utf16 == local).then_some(self.text.len())
+    }
+
+    /// Keeps the candidate's text, runs, lines and block kind, but exposes
+    /// source-document positions to hit testing and caret lookup.
+    pub(super) fn with_composition_source(
+        mut self,
+        first: Option<&Self>,
+        last: Option<&Self>,
+        selection: TextSelection,
+        raw_len: usize,
+        piece: PreeditPiece,
+    ) -> Result<Self, DocumentError> {
+        let invalid = || {
+            DocumentError::InvalidDocument(
+                "composition source does not match the candidate projection".to_owned(),
+            )
+        };
+
+        let mut points = Vec::new();
+
+        if let Some(source) = first {
+            let prefix_end = source
+                .byte_at_candidate_position(selection.from())
+                .ok_or_else(invalid)?;
+
+            let prefix = &source.text[..prefix_end];
+
+            if !self.text.starts_with(prefix) {
+                return Err(invalid());
+            }
+
+            for (byte, utf16) in text_boundaries(&source.text) {
+                if byte > prefix_end {
+                    break;
+                }
+
+                points.push((
+                    byte,
+                    Position::from_utf16_offset(source.start.utf16_offset() + utf16),
+                ));
+            }
+        }
+
+        if let Some(source) = last {
+            let suffix_start = source
+                .byte_at_candidate_position(selection.to())
+                .ok_or_else(invalid)?;
+
+            let suffix = &source.text[suffix_start..];
+
+            if !self.text.ends_with(suffix) {
+                return Err(invalid());
+            }
+
+            let display_start = self.text.len() - suffix.len();
+
+            for (byte, utf16) in text_boundaries(&source.text) {
+                if byte >= suffix_start {
+                    points.push((
+                        display_start + byte - suffix_start,
+                        Position::from_utf16_offset(source.start.utf16_offset() + utf16),
+                    ));
+                }
+            }
+        }
+
+        self.start = if let Some(source) = first {
+            source.start
+        } else {
+            selection.from()
+        };
+
+        self.composition = Some(CompositionMap {
+            points,
+            preedit: piece.display,
+            source_preedit: piece.raw,
+            contracted_lfs: piece.contracted_lfs,
+            preedit_len: raw_len,
+            separator: piece.separator,
+            replacement_start: selection.from(),
+            head: selection.head(),
+            cursor_byte: piece.cursor,
+        });
+
+        Ok(self)
     }
 
     fn byte_at_utf16_boundary(&self, target: usize) -> Option<usize> {
@@ -317,220 +441,6 @@ impl ParagraphView {
         None
     }
 
-    pub(super) fn compose(
-        first: &Self,
-        last: &Self,
-        selection: TextSelection,
-        preedit: &str,
-        cursor_byte: Option<usize>,
-        preedit_marks: &[Mark],
-    ) -> Result<Self, DocumentError> {
-        let invalid_position = || {
-            DocumentError::InvalidDocument(
-                "composition replacement range does not match its projection".to_owned(),
-            )
-        };
-
-        let from = selection
-            .from()
-            .utf16_offset()
-            .checked_sub(first.start.utf16_offset())
-            .ok_or_else(invalid_position)?;
-
-        let to = selection
-            .to()
-            .utf16_offset()
-            .checked_sub(last.start.utf16_offset())
-            .ok_or_else(invalid_position)?;
-
-        let prefix_end = first
-            .byte_at_utf16_boundary(from)
-            .ok_or_else(invalid_position)?;
-
-        let suffix_start = last
-            .byte_at_utf16_boundary(to)
-            .ok_or_else(invalid_position)?;
-
-        let cursor_byte = cursor_byte.unwrap_or(0);
-
-        if cursor_byte > preedit.len() || !preedit.is_char_boundary(cursor_byte) {
-            return Err(DocumentError::InvalidDocument(
-                "composition cursor is not a valid UTF-8 boundary".to_owned(),
-            ));
-        }
-
-        let prefix = &first.text[..prefix_end];
-        let suffix = &last.text[suffix_start..];
-
-        let mut text = String::with_capacity(prefix.len() + preedit.len() + suffix.len());
-
-        text.push_str(prefix);
-        text.push_str(preedit);
-        text.push_str(suffix);
-
-        let preedit_range = prefix.len()..prefix.len() + preedit.len();
-
-        let mut points = Vec::new();
-
-        for (byte, utf16) in text_boundaries(&first.text) {
-            if byte > prefix_end {
-                break;
-            }
-
-            points.push((
-                byte,
-                Position::from_utf16_offset(first.start.utf16_offset() + utf16),
-            ));
-        }
-
-        for (byte, utf16) in text_boundaries(&last.text) {
-            if byte < suffix_start {
-                continue;
-            }
-
-            points.push((
-                preedit_range.end + byte - suffix_start,
-                Position::from_utf16_offset(last.start.utf16_offset() + utf16),
-            ));
-        }
-        let mut runs = Vec::new();
-
-        if first.kind == TextBlockKind::CodeBlock && first.start == last.start {
-            append_text_run(&mut runs, 0..text.len(), &[]);
-        } else {
-            append_clipped_runs(&mut runs, &first.runs, 0..prefix_end, 0);
-
-            append_text_run(
-                &mut runs,
-                prefix.len()..prefix.len() + preedit.len(),
-                preedit_marks,
-            );
-
-            append_clipped_runs(
-                &mut runs,
-                &last.runs,
-                suffix_start..last.text.len(),
-                prefix.len() + preedit.len(),
-            );
-        }
-
-        let lines = logical_lines(&text);
-
-        Ok(Self {
-            kind: first.kind,
-            container: first.container.clone(),
-            start: first.start,
-            text,
-            runs,
-            lines,
-            composition: Some(CompositionMap {
-                points,
-                preedit: preedit_range,
-                source_preedit: 0..preedit.len(),
-                preedit_len: preedit.len(),
-                separator: None,
-                replacement_start: selection.from(),
-                head: selection.head(),
-                cursor_byte: Some(prefix.len() + cursor_byte),
-            }),
-        })
-    }
-
-    pub(super) fn compose_list(
-        first: &Self,
-        last: &Self,
-        selection: TextSelection,
-        preedit: &str,
-        cursor_byte: Option<usize>,
-        preedit_marks: &[Mark],
-    ) -> Result<Vec<Self>, DocumentError> {
-        let composed = Self::compose(first, last, selection, preedit, cursor_byte, preedit_marks)?;
-
-        let items = list_preedit_items(preedit);
-
-        if items.len() == 1 {
-            return Ok(vec![composed]);
-        }
-
-        let composition = composed.composition.as_ref().ok_or_else(|| {
-            DocumentError::InvalidDocument("list composition mapping is missing".to_owned())
-        })?;
-
-        let cursor_byte = cursor_byte.unwrap_or(0);
-        let mut views = Vec::with_capacity(items.len());
-
-        for (index, item) in items.iter().enumerate() {
-            let start = if index == 0 {
-                0
-            } else {
-                composition.preedit.start + item.text.start
-            };
-
-            let end = if index + 1 == items.len() {
-                composed.text.len()
-            } else {
-                composition.preedit.start + item.text.end
-            };
-
-            let text = composed.text[start..end].to_owned();
-
-            let preedit_start = composition.preedit.start + item.text.start - start;
-
-            let preedit_end = composition.preedit.start + item.text.end - start;
-
-            let local_cursor = if item.text.start <= cursor_byte && cursor_byte <= item.text.end {
-                Some(preedit_start + cursor_byte - item.text.start)
-            } else if index > 0
-                && items[index - 1].text.end < cursor_byte
-                && cursor_byte < item.text.start
-            {
-                // A cursor between CR and LF belongs downstream,
-                // matching normalization of the consumed prefix.
-                Some(preedit_start)
-            } else {
-                None
-            };
-
-            let points = composition
-                .points
-                .iter()
-                .filter(|(byte, _)| start <= *byte && *byte <= end)
-                .map(|(byte, original)| (*byte - start, *original))
-                .collect();
-
-            let mut runs = Vec::new();
-
-            append_clipped_runs(&mut runs, &composed.runs, start..end, 0);
-
-            let lines = logical_lines(&text);
-
-            views.push(Self {
-                kind: composed.kind,
-                container: composed.container.clone(),
-                start: if index == 0 {
-                    composed.start
-                } else {
-                    selection.from()
-                },
-                text,
-                runs,
-                lines,
-                composition: Some(CompositionMap {
-                    points,
-                    preedit: preedit_start..preedit_end,
-                    source_preedit: item.text.clone(),
-                    preedit_len: preedit.len(),
-                    separator: item.separator.clone(),
-                    replacement_start: selection.from(),
-                    head: selection.head(),
-                    cursor_byte: local_cursor,
-                }),
-            });
-        }
-
-        Ok(views)
-    }
-
     fn display_text_position(&self, byte: usize) -> Option<TextPosition> {
         if byte > self.text.len() || !self.text.is_char_boundary(byte) {
             return None;
@@ -566,7 +476,6 @@ impl ParagraphView {
         ))
     }
 
-    /// Clips a full raw-preedit UTF-8 range to this projected item.
     pub(crate) fn composition_selection_range(
         &self,
         selection: &Range<usize>,
@@ -577,17 +486,19 @@ impl ParagraphView {
             return None;
         }
 
-        let from = selection.start.max(composition.source_preedit.start);
+        let raw_from = selection.start.max(composition.source_preedit.start);
+        let raw_to = selection.end.min(composition.source_preedit.end);
 
-        let to = selection.end.min(composition.source_preedit.end);
-
-        if from >= to {
+        if raw_from >= raw_to {
             return None;
         }
 
-        let from = composition.preedit.start + from - composition.source_preedit.start;
+        let from = composition.display_preedit_byte(raw_from);
+        let to = composition.display_preedit_byte(raw_to);
 
-        let to = composition.preedit.start + to - composition.source_preedit.start;
+        if from == to {
+            return None;
+        }
 
         Some((
             self.display_text_position(from)?,
@@ -817,65 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn underline_ranges_follow_composition_display_and_inherited_marks() {
-        use super::append_text_run;
-        use crate::document::{Mark, TextSelection};
-
-        let mut runs = Vec::new();
-        append_text_run(&mut runs, 0..4, &[Mark::Underline]);
-
-        let original = ParagraphView::with_runs(
-            Position::from_utf16_offset(1),
-            "ABCD".to_owned(),
-            runs,
-            TextBlockKind::Paragraph,
-        );
-
-        let selection = TextSelection::new(
-            Position::from_utf16_offset(2),
-            Position::from_utf16_offset(4),
-        );
-
-        let without_underline =
-            ParagraphView::compose(&original, &original, selection, "中\n😀", None, &[])
-                .expect("composition projection must succeed");
-
-        assert_eq!(without_underline.text(), "A中\n😀D");
-
-        assert_eq!(
-            without_underline.underline_text_ranges(),
-            vec![
-                (
-                    TextPosition { line: 0, byte: 0 },
-                    TextPosition { line: 0, byte: 1 },
-                ),
-                (
-                    TextPosition { line: 1, byte: 4 },
-                    TextPosition { line: 1, byte: 5 },
-                ),
-            ]
-        );
-
-        let with_underline = ParagraphView::compose(
-            &original,
-            &original,
-            selection,
-            "中\n😀",
-            None,
-            &[Mark::Underline],
-        )
-        .expect("composition projection must succeed");
-
-        assert_eq!(
-            with_underline.underline_text_ranges(),
-            vec![(
-                TextPosition { line: 0, byte: 0 },
-                TextPosition { line: 1, byte: 5 },
-            )]
-        );
-    }
-
-    #[test]
     fn code_ranges_use_display_coordinates_and_ignore_other_marks() {
         use super::append_text_run;
         use crate::document::Mark;
@@ -955,37 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn composition_preserves_the_first_text_block_kind() {
-        use crate::document::TextSelection;
-
-        let mut runs = Vec::new();
-        super::append_text_run(&mut runs, 0..2, &[]);
-
-        let original = ParagraphView::with_runs(
-            Position::from_utf16_offset(1),
-            "AB".to_owned(),
-            runs,
-            TextBlockKind::Heading { level: 2 },
-        );
-
-        let composed = ParagraphView::compose(
-            &original,
-            &original,
-            TextSelection::new(
-                Position::from_utf16_offset(1),
-                Position::from_utf16_offset(2),
-            ),
-            "C",
-            Some(0),
-            &[],
-        )
-        .expect("composition projection");
-
-        assert_eq!(composed.text(), "CB");
-        assert_eq!(composed.kind(), TextBlockKind::Heading { level: 2 });
-    }
-
-    #[test]
     fn code_block_projection_maps_utf16_positions_across_empty_and_trailing_lines() {
         let text = "A😀\n\nB\n".to_owned();
         let mut runs = Vec::new();
@@ -1021,38 +842,103 @@ mod tests {
     }
 
     #[test]
-    fn composition_preserves_code_block_kind_and_unmarked_fragments() {
-        use crate::document::TextSelection;
+    fn multiline_heading_preedit_uses_candidate_blocks_and_source_marks() {
+        use crate::document::{Document, Mark, TextSelection};
 
-        let mut runs = Vec::new();
-        super::append_text_run(&mut runs, 0..2, &[]);
-
-        let original = ParagraphView::with_runs(
-            Position::from_utf16_offset(1),
-            "AB".to_owned(),
-            runs,
-            TextBlockKind::CodeBlock,
-        );
-
-        let composed = ParagraphView::compose(
-            &original,
-            &original,
-            TextSelection::new(
-                Position::from_utf16_offset(1),
-                Position::from_utf16_offset(2),
-            ),
-            "中",
-            Some(0),
-            &[],
+        let document = Document::from_json(
+            r#"{
+                "type": "doc",
+                "content": [{
+                    "type": "heading",
+                    "attrs": {"level": 2},
+                    "content": [{
+                        "type": "text",
+                        "text": "ABCD",
+                        "marks": [{"type": "underline"}]
+                    }]
+                }]
+            }"#,
         )
-        .expect("composition projection");
+        .expect("valid heading");
 
-        assert_eq!(composed.kind(), TextBlockKind::CodeBlock);
-        assert_eq!(composed.text(), "中B");
-        assert!(
-            composed
-                .marked_fragments()
-                .all(|(_, marks)| marks.is_empty())
-        );
+        let pos = Position::from_utf16_offset;
+        let selection = TextSelection::new(pos(2), pos(4));
+
+        for inherit in [false, true] {
+            let marks: &[Mark] = if inherit { &[Mark::Underline] } else { &[] };
+
+            let views = document
+                .composition_paragraph_views(selection, "中\n😀", Some(4), Some(marks))
+                .expect("project multiline heading");
+
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0].text(), "A中");
+            assert_eq!(views[1].text(), "😀D");
+            assert_eq!(views[0].kind(), TextBlockKind::Heading { level: 2 });
+
+            let end = |byte| TextPosition { line: 0, byte };
+
+            assert_eq!(
+                views[0].underline_text_ranges(),
+                vec![(end(0), end(if inherit { 4 } else { 1 }))],
+            );
+            assert_eq!(
+                views[1].underline_text_ranges(),
+                vec![(end(if inherit { 0 } else { 4 }), end(5))],
+            );
+
+            assert_eq!(views[0].text_position(selection.head()), None);
+            assert_eq!(views[1].text_position(selection.head()), Some(end(0)));
+            assert_eq!(views[1].document_position(end(5)), Some(pos(5)));
+        }
+    }
+
+    #[test]
+    fn code_preedit_normalizes_crlf_without_losing_raw_offsets() {
+        use crate::document::{Document, Mark, TextSelection};
+
+        let document = Document::from_json(
+            r#"{
+                "type": "doc",
+                "content": [{
+                    "type": "code_block",
+                    "content": [{"type": "text", "text": "AB"}]
+                }]
+            }"#,
+        )
+        .expect("valid code document");
+
+        let pos = Position::from_utf16_offset;
+        let selection = TextSelection::new(pos(1), pos(2));
+        let raw = "中\r\n😀";
+
+        for cursor in [4, 5] {
+            let views = document
+                .composition_paragraph_views(selection, raw, Some(cursor), Some(&[Mark::Strong]))
+                .expect("project code preedit");
+
+            assert_eq!(views.len(), 1);
+
+            let view = &views[0];
+            assert_eq!(view.kind(), TextBlockKind::CodeBlock);
+            assert_eq!(view.text(), "中\n😀B");
+            assert!(view.marked_fragments().all(|(_, marks)| marks.is_empty()));
+
+            assert_eq!(
+                view.text_position(selection.head()),
+                Some(TextPosition { line: 1, byte: 0 }),
+            );
+            assert_eq!(
+                view.composition_selection_range(&(5..9)),
+                Some((
+                    TextPosition { line: 1, byte: 0 },
+                    TextPosition { line: 1, byte: 4 },
+                )),
+            );
+            assert_eq!(
+                view.document_position(TextPosition { line: 1, byte: 5 }),
+                Some(pos(3)),
+            );
+        }
     }
 }
