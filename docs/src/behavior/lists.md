@@ -2,8 +2,6 @@
 
 Use bullet or numbered lists to organize paragraphs. Each item can contain formatted text and line breaks. Nested lists and items containing multiple paragraphs are not supported yet.
 
-In the examples below, `|` marks the cursor.
-
 ## Create or change a list
 
 Select paragraphs and choose **Bullet list** or **Ordered list**. Each paragraph becomes an item. With no selection, only the current paragraph is used.
