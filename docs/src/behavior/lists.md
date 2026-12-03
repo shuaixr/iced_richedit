@@ -98,9 +98,16 @@ Before:                  After:
 
 Deleting all item content leaves one empty item. Press Enter to turn it into a normal paragraph.
 
-You can also select from a list item into the normal paragraph immediately after the list. Deleting or replacing that selection joins the paragraph's remaining text to the starting item. Items before the selection and blocks after that paragraph are kept. Enter, Shift+Enter, and multiline paste work on this selection too.
+You can also select from a paragraph into a list, or from one list into another. In the example below, select from just after `ab` to just before `gh`, then type `X`. The two pieces of text join in item 3. Item 21 still belongs to the second list, so it keeps its number:
 
-You cannot yet replace text selected from a normal paragraph into a list, across separate lists, or across a quote boundary. When a selection starts in a list, it can only reach into the paragraph immediately after it. If an edit is not supported, the document stays unchanged.
+```text
+Before:                  After:
+
+ 3. abcd                  3. abX|gh
+
+20. efgh                 21. tail
+21. tail
+```
 
 ## Paste
 
@@ -117,9 +124,7 @@ Blank lines are kept as empty items. Pasting a newline into an empty item create
 
 ## Input methods
 
-You can use an input method within an item or to replace selected text in the same list. Cancelling input leaves the original text unchanged. Confirming text with line breaks creates new items, just like pasting several lines.
-
-Input methods cannot yet replace a selection that spans a list and the following paragraph.
+If you use an input method, you can start typing over a selection even when it [extends beyond the list](./#selections-across-blocks). As you type in a list item, each new line appears as another item. Cancel and the original text comes back. If you confirm instead, a single Undo brings it back.
 
 ## Numbers, selection, and undo
 
@@ -127,6 +132,6 @@ Click a bullet or number to place the cursor at the start of its item. Bullets a
 
 Use Up and Down to move between lines. Hold Shift to extend the selection.
 
-Use Undo and Redo to reverse or restore edits. Pasting several lines or confirming input through an input method can be undone in one step.
+A multiline paste is one edit: Undo removes all the pasted lines together, and Redo puts them back.
 
 Numbered lists accept starting numbers from 1 to 4,294,967,295. The last item's number must also fit in that range. An edit that would exceed it leaves the document unchanged.

@@ -21,7 +21,7 @@ let a = 1;|              let a = 1;
                          |
 ```
 
-With text selected, Enter replaces the selection with a line break.
+With text selected inside a code block, Enter replaces the selection with a line break.
 
 ## Backspace and Delete
 
@@ -59,7 +59,9 @@ Word deletion follows the same rules at these boundaries. If text is selected, d
 
 Pasting several lines keeps them in the same code block. Blank lines and a final line break are preserved. Line endings are converted to the editor's standard newline format.
 
-Input methods can insert or replace text in a code block, including text containing line breaks. The inserted text has no inline formatting.
+If you use an input method, you can type several lines of code before confirming. They stay in the same code block as plain text.
+
+You can also [select from a paragraph or list item into code](./#selections-across-blocks). If you delete that selection and the rest of the code joins the paragraph or list item, it keeps its line breaks.
 
 ## Undo and redo
 
