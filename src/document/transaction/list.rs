@@ -67,11 +67,9 @@ impl Transaction {
 
             candidate.validate_selection(selection)?;
 
-            let blocks = selected_top_level_blocks(
-                &self.transform.doc,
-                selection.from().utf16_offset(),
-                selection.to().utf16_offset(),
-            )?;
+            let root = &self.transform.doc;
+            let end = list_formatting_end(root, selection)?;
+            let blocks = selected_top_level_blocks(root, selection.from().utf16_offset(), end)?;
 
             if blocks.is_empty() {
                 return Err(DocumentError::TransformFailed(
@@ -168,10 +166,24 @@ impl Transaction {
 
             candidate.validate_selection(selection)?;
 
-            let source = selected_supported_list(&self.transform.doc, selection)?;
+            let root = &self.transform.doc;
+            let end = list_formatting_end(root, selection)?;
+
+            // Resolve the list at the start and validate all its items,
+            // including unselected siblings, before accepting a no-op.
+            let source = selected_supported_list(root, TextSelection::cursor(selection.from()))?;
+            let after = source
+                .before
+                .checked_add(source.node.node_size())
+                .ok_or_else(position_overflow)?;
+
+            if end > after {
+                return Err(DocumentError::TransformFailed(
+                    "list conversion must stay within one list".to_owned(),
+                ));
+            }
 
             let target = change.target_kind(source.kind)?;
-
             if target == source.kind {
                 return Ok(selection);
             }
@@ -192,10 +204,6 @@ impl Transaction {
             }
 
             let before = source.before;
-            let after = before
-                .checked_add(source.node.node_size())
-                .ok_or_else(position_overflow)?;
-
             self.apply_steps(&[Step::Replace(ReplaceStep {
                 span: Span {
                     from: before,
@@ -734,6 +742,36 @@ impl Transaction {
 
                Ok(Some(cursor))
            })
+    }
+}
+
+/// Returns the exclusive end used to choose root blocks for list formatting.
+///
+/// The original selection remains the source of truth for cursor mapping.
+/// Call after validating the selection against the current candidate.
+fn list_formatting_end(
+    root: &DynamicNode,
+    selection: TextSelection,
+) -> Result<usize, DocumentError> {
+    let to = selection.to().utf16_offset();
+
+    if selection.is_empty() {
+        return Ok(to);
+    }
+
+    let end = ResolvedPos::<Dyn>::resolve(root, to)
+        .map_err(|_| DocumentError::InvalidPosition { position: to })?;
+
+    // At the start of the first text block of a root child, none of that
+    // child's content is selected. This also holds for an empty first block.
+    let at_root_child_start =
+        end.parent_offset == 0 && (1..end.depth).all(|depth| end.index(depth) == 0);
+
+    if at_root_child_start {
+        end.before(1)
+            .ok_or(DocumentError::InvalidPosition { position: to })
+    } else {
+        Ok(to)
     }
 }
 
@@ -1477,8 +1515,8 @@ mod tests {
         ]);
 
         for selection in [
-            TextSelection::new(position(3), position(10)),
-            TextSelection::new(position(10), position(3)),
+            TextSelection::new(position(3), position(11)),
+            TextSelection::new(position(11), position(3)),
             TextSelection::new(position(3), position(15)),
         ] {
             let mut transaction = original.transaction();

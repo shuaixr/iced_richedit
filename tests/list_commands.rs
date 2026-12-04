@@ -67,6 +67,71 @@ fn document_json(editor: &EditorState) -> Value {
         .expect("valid JSON")
 }
 
+fn assert_formatting_excludes_terminal_container(wrap: bool) {
+    for text in ["B", ""] {
+        let tail = paragraph(text);
+        let quote = json!({
+            "type": "blockquote",
+            "content": [tail]
+        });
+        let bullets = list("bullet_list", 1, vec![tail]);
+
+        // A starts at 1. The first paragraph inside the following
+        // quote starts at 5; inside the following list it starts at 6.
+        for (container, end) in [(quote, 5), (bullets, 6)] {
+            for reverse in [false, true] {
+                let mut editor = editor_with(vec![paragraph("A"), container.clone()]);
+                let original = document_json(&editor);
+
+                let directional_range = |start, end| {
+                    if reverse {
+                        TextSelection::new(position(end), position(start))
+                    } else {
+                        TextSelection::new(position(start), position(end))
+                    }
+                };
+
+                let selection = directional_range(1, end);
+                editor.set_selection(selection).expect("select only A");
+
+                let (first, mapped) = if wrap {
+                    editor.set_bullet_list().expect("wrap only A");
+
+                    // The list and item add two opening and two closing
+                    // positions. The endpoint in the untouched block moves too.
+                    (
+                        list("bullet_list", 1, vec![paragraph("A")]),
+                        directional_range(3, end + 4),
+                    )
+                } else {
+                    editor.set_heading(1).expect("convert only A to a heading");
+
+                    let heading = json!({
+                                              "type": "heading",
+                                              "attrs": {"level": 1},
+                                              "content": [{"type": "text", "text":
+                    "A"}]
+                                          });
+
+                    (heading, selection)
+                };
+
+                assert_eq!(
+                    document_json(&editor)["content"],
+                    json!([first, container]),
+                    "wrap={wrap}, text={text:?}, reverse={reverse}",
+                );
+                assert_eq!(editor.selection(), mapped);
+
+                editor.undo().expect("undo formatting");
+                assert_eq!(document_json(&editor), original);
+                assert_eq!(editor.selection(), selection);
+                assert!(!editor.can_undo());
+            }
+        }
+    }
+}
+
 #[test]
 fn creating_lists_preserves_direction_and_is_one_history_event() {
     for ordered in [false, true] {
@@ -606,4 +671,123 @@ fn public_transaction_list_commands_use_the_current_candidate() {
         transaction.commit().to_json().expect("serialize result"),
         original.to_json().expect("serialize original"),
     );
+}
+
+#[test]
+fn setting_a_heading_excludes_a_terminal_quote_or_list_at_its_text_start() {
+    assert_formatting_excludes_terminal_container(false);
+}
+
+#[test]
+fn wrapping_in_a_list_excludes_a_terminal_quote_or_list_at_its_text_start() {
+    assert_formatting_excludes_terminal_container(true);
+}
+
+#[test]
+fn setting_a_heading_includes_an_empty_paragraph_at_the_cursor_or_inside_the_range() {
+    let empty_heading = json!({
+        "type": "heading",
+        "attrs": {"level": 2}
+    });
+    let first_heading = json!({
+        "type": "heading",
+        "attrs": {"level": 2},
+        "content": [{"type": "text", "text": "A"}]
+    });
+
+    // A starts at 1, the empty paragraph at 4, and Z at 6.
+    for (selection, expected_first) in [
+        (TextSelection::cursor(position(4)), paragraph("A")),
+        (
+            TextSelection::new(position(1), position(6)),
+            first_heading.clone(),
+        ),
+        (TextSelection::new(position(6), position(1)), first_heading),
+    ] {
+        let mut editor = editor_with(vec![paragraph("A"), paragraph(""), paragraph("Z")]);
+        editor.set_selection(selection).expect("select blocks");
+
+        editor.set_heading(2).expect("format the empty paragraph");
+
+        assert_eq!(
+            document_json(&editor)["content"],
+            json!([expected_first, empty_heading, paragraph("Z")]),
+        );
+        assert_eq!(editor.selection(), selection);
+    }
+}
+
+#[test]
+fn setting_list_order_requires_one_touched_list_not_two_endpoints_in_one_list() {
+    for reverse in [false, true] {
+        for (end, touches_second) in [(10, false), (11, true)] {
+            let mut editor = editor_with(vec![
+                list("ordered_list", 3, vec![paragraph("A")]),
+                list("ordered_list", 20, vec![paragraph("B")]),
+            ]);
+
+            // A occupies 3..4 and B occupies 10..11.
+            let selection = if reverse {
+                TextSelection::new(position(end), position(3))
+            } else {
+                TextSelection::new(position(3), position(end))
+            };
+            editor.set_selection(selection).expect("select list text");
+
+            let original = document_json(&editor);
+            let context = editor.composition_context();
+            let result = editor.set_list_order(7);
+
+            if touches_second {
+                assert!(result.is_err());
+                assert_eq!(document_json(&editor), original);
+                assert_eq!(editor.selection(), selection);
+
+                assert!(editor.is_composition_context_current(&context));
+                assert!(!editor.can_undo());
+            } else {
+                result.expect("change only the first list's order");
+                assert_eq!(
+                    document_json(&editor)["content"],
+                    json!([
+                        list("ordered_list", 7, vec![paragraph("A")]),
+                        list("ordered_list", 20, vec![paragraph("B")])
+                    ]),
+                );
+                assert_eq!(editor.selection(), selection);
+
+                editor.undo().expect("undo the order change");
+                assert_eq!(document_json(&editor), original);
+                assert_eq!(editor.selection(), selection);
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapping_rejects_a_range_that_includes_the_first_item_of_a_later_list() {
+    for reverse in [false, true] {
+        let mut editor = editor_with(vec![
+            paragraph("A"),
+            list("bullet_list", 1, vec![paragraph("B"), paragraph("C")]),
+        ]);
+
+        // A starts at 1, B at 6, and C at 11. Stopping before C
+        // excludes C, but B is still part of the selected range.
+        let selection = if reverse {
+            TextSelection::new(position(11), position(1))
+        } else {
+            TextSelection::new(position(1), position(11))
+        };
+        editor.set_selection(selection).expect("select A and B");
+
+        let original = document_json(&editor);
+        let context = editor.composition_context();
+
+        assert!(editor.set_bullet_list().is_err());
+        assert_eq!(document_json(&editor), original);
+        assert_eq!(editor.selection(), selection);
+        assert!(editor.is_composition_context_current(&context));
+        assert!(!editor.can_undo());
+    }
 }
