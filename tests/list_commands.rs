@@ -5,6 +5,14 @@ use iced_richedit::{
 
 use serde_json::{Value, json};
 
+fn mixed_inline_content() -> Value {
+    json!([
+        {"type": "text", "text": "A"},
+        {"type": "text", "text": "BC", "marks": [{"type": "strong"}]},
+        {"type": "text", "text": "D", "marks": [{"type": "code"}]}
+    ])
+}
+
 fn position(offset: usize) -> Position {
     Position::from_utf16_offset(offset)
 }
@@ -139,6 +147,83 @@ fn creating_lists_preserves_direction_and_is_one_history_event() {
     }
 }
 
+#[test]
+fn block_formatting_preserves_inline_marks_in_body_heading_and_quote() {
+    let content = mixed_inline_content();
+    let body = json!({"type": "paragraph", "content": content});
+    let heading = json!({
+        "type": "heading",
+        "attrs": {"level": 1},
+        "content": content
+    });
+
+    let mut editor = editor_with(vec![body.clone()]);
+    let original = document_json(&editor);
+
+    editor.set_heading(1).expect("convert body to heading");
+    assert_eq!(document_json(&editor)["content"], json!([heading]));
+
+    editor.set_blockquote().expect("quote the heading");
+    assert_eq!(
+        document_json(&editor)["content"],
+        json!([{"type": "blockquote", "content": [heading]}]),
+    );
+
+    editor
+        .set_paragraph()
+        .expect("convert quoted heading to body");
+    assert_eq!(
+        document_json(&editor)["content"],
+        json!([{"type": "blockquote", "content": [body]}]),
+    );
+
+    editor.remove_blockquote().expect("remove quote");
+    assert_eq!(document_json(&editor), original);
+}
+
+#[test]
+fn heading_to_list_preserves_inline_marks_and_cursor_in_one_edit() {
+    for kind in ["bullet_list", "ordered_list"] {
+        let content = mixed_inline_content();
+        let heading = json!({
+            "type": "heading",
+            "attrs": {"level": 1},
+            "content": content
+        });
+        let body = json!({"type": "paragraph", "content": content});
+        let mut editor = editor_with(vec![heading]);
+
+        // A B|C D: keep the cursor inside the strong text.
+        let cursor = TextSelection::cursor(position(3));
+        editor
+            .set_selection(cursor)
+            .expect("place cursor in heading");
+        let original = document_json(&editor);
+
+        if kind == "ordered_list" {
+            editor.set_ordered_list().expect("number the heading");
+        } else {
+            editor
+                .set_bullet_list()
+                .expect("add a bullet to the heading");
+        }
+
+        let changed = document_json(&editor);
+        let wrapped_cursor = TextSelection::cursor(position(5));
+
+        assert_eq!(changed["content"], json!([list(kind, 1, vec![body])]));
+        assert_eq!(editor.selection(), wrapped_cursor);
+
+        editor.undo().expect("undo list creation");
+        assert_eq!(document_json(&editor), original);
+        assert_eq!(editor.selection(), cursor);
+        assert!(!editor.can_undo());
+
+        editor.redo().expect("redo list creation");
+        assert_eq!(document_json(&editor), changed);
+        assert_eq!(editor.selection(), wrapped_cursor);
+    }
+}
 #[test]
 fn list_conversion_and_order_changes_use_the_whole_list() {
     let mut editor = editor_with(vec![list(

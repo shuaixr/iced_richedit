@@ -11,8 +11,9 @@ use prosemirror::{
 
 use super::Transaction;
 use crate::document::{
-    Document, DocumentError, Position, TextSelection,
+    Document, DocumentError, Position, TextBlockKind, TextSelection,
     list::{ListItemSource, ListKind, ListSource, selected_list_items},
+    schema::DocumentSchema,
     structure::selected_top_level_blocks,
     text_block::TextBlockSource,
 };
@@ -50,7 +51,7 @@ impl ListChange {
 }
 
 impl Transaction {
-    /// Wraps selected root paragraphs in one list, with one item per paragraph.
+    /// Wraps root paragraphs and headings in a list with one paragraph per item.
     ///
     /// Validates and constructs the complete replacement before applying a
     /// step. This primitive does not dispatch editor state changes.
@@ -78,11 +79,10 @@ impl Transaction {
                 ));
             }
 
-            // Preflight all source nodes before constructing or applying
-            // the replacement.
-            for (_, paragraph) in &blocks {
-                ensure_wrappable_paragraph(paragraph)?;
-            }
+            let items = blocks
+                .iter()
+                .map(|(_, block)| list_item_from_block(&schema, block))
+                .collect::<Result<Vec<_>, _>>()?;
 
             let before = blocks[0].0;
             let (last_before, last) = blocks.last().expect("selected blocks are nonempty");
@@ -96,12 +96,6 @@ impl Transaction {
                 .checked_mul(2)
                 .and_then(|size| size.checked_add(2))
                 .ok_or_else(position_overflow)?;
-
-            let mut items = Vec::with_capacity(blocks.len());
-
-            for (_, paragraph) in &blocks {
-                items.push(schema.list_item_node(paragraph)?);
-            }
 
             let list =
                 schema
@@ -782,20 +776,47 @@ fn selected_supported_list(
     Ok(list)
 }
 
-fn ensure_wrappable_paragraph(paragraph: &DynamicNode) -> Result<(), DocumentError> {
-    if paragraph.r#type().name() != "paragraph"
-        || !paragraph.is_textblock()
-        || paragraph.is_atom()
-        || paragraph.r#type().is_isolating()
+fn list_item_from_block(
+    schema: &DocumentSchema,
+    block: &DynamicNode,
+) -> Result<DynamicNode, DocumentError> {
+    if !matches!(block.r#type().name(), "paragraph" | "heading")
+        || !block.is_textblock()
+        || block.is_atom()
+        || block.r#type().is_isolating()
     {
         return Err(DocumentError::TransformFailed(
-            "list wrapping currently requires root-level paragraphs".to_owned(),
+            "list wrapping requires root-level paragraphs or headings".to_owned(),
         ));
     }
 
-    paragraph.check().map_err(DocumentError::InvalidDocument)?;
+    block.check().map_err(DocumentError::InvalidDocument)?;
 
-    Ok(())
+    match TextBlockKind::from_node(block)? {
+        TextBlockKind::Paragraph => schema.list_item_node(block),
+        TextBlockKind::Heading { level } => {
+            // Converting a heading removes its level, not arbitrary attributes.
+            if block.attrs_json() != serde_json::json!({ "level": level }) {
+                return Err(DocumentError::TransformFailed(
+                    "list wrapping cannot preserve custom heading attributes".to_owned(),
+                ));
+            }
+
+            let paragraph_type = schema.text_block_type(TextBlockKind::Paragraph)?;
+            if paragraph_type.is_atom() || paragraph_type.is_isolating() {
+                return Err(DocumentError::TransformFailed(
+                    "list wrapping requires a non-atomic, non-isolating paragraph".to_owned(),
+                ));
+            }
+
+            let paragraph = paragraph_type.create_node(block.content(), block.marks());
+
+            paragraph.check().map_err(DocumentError::InvalidDocument)?;
+
+            schema.list_item_node(&paragraph)
+        }
+        TextBlockKind::CodeBlock => unreachable!("only paragraphs and headings passed preflight"),
+    }
 }
 
 fn map_wrapped_selection(
@@ -1143,14 +1164,6 @@ mod tests {
     #[test]
     fn unsupported_later_blocks_leave_the_transaction_unchanged() {
         for (unsupported, end) in [
-            (
-                json!({
-                    "type": "heading",
-                    "attrs": {"level": 2},
-                    "content": [{"type": "text", "text": "B"}]
-                }),
-                5,
-            ),
             (
                 json!({
                     "type": "code_block",
